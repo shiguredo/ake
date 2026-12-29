@@ -120,6 +120,8 @@ function isQueryColumnType(value: string): value is QueryColumnType {
     case "int32":
     case "int64":
     case "int128":
+    case "decimal":
+    case "list":
     case "float32":
     case "float64":
     case "string":
@@ -187,6 +189,16 @@ function serializeResult(result: SqlResult): QueryResult {
       case "interval": {
         // DuckDB の INTERVAL 表記の文字列
         values = result.takeColumnInterval(index);
+        break;
+      }
+      case "decimal": {
+        // スケールを保った 10 進の文字列
+        values = result.takeColumnDecimal(index);
+        break;
+      }
+      case "list": {
+        // JSON の配列の文字列
+        values = result.takeColumnList(index);
         break;
       }
       case "int128": {

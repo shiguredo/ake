@@ -13,7 +13,7 @@ use crate::regex_functions;
 use crate::time;
 use crate::time_bucket;
 use crate::timezone;
-use crate::types::Type;
+use crate::types::{ListElement, Type};
 use crate::value::Value;
 
 /// スカラー関数。
@@ -37,6 +37,10 @@ pub enum ScalarFunction {
     RegexpFullMatch,
     /// 正規表現のキャプチャグループを取り出す。
     RegexpExtract,
+    /// 正規表現の一致を置換する。
+    RegexpReplace,
+    /// 正規表現に一致したグループをすべて取り出す。
+    RegexpExtractAll,
     /// マイクロ秒のエポック値と日時を相互に変換する。
     EpochMs,
     /// 秒を TIMESTAMPTZ へ変換する。
@@ -467,6 +471,10 @@ impl ScalarFunction {
             Some(Self::RegexpFullMatch)
         } else if name.eq_ignore_ascii_case("regexp_extract") {
             Some(Self::RegexpExtract)
+        } else if name.eq_ignore_ascii_case("regexp_replace") {
+            Some(Self::RegexpReplace)
+        } else if name.eq_ignore_ascii_case("regexp_extract_all") {
+            Some(Self::RegexpExtractAll)
         } else if name.eq_ignore_ascii_case("epoch_ms") {
             Some(Self::EpochMs)
         } else if name.eq_ignore_ascii_case("to_timestamp") {
@@ -512,6 +520,8 @@ impl ScalarFunction {
             Self::RegexpMatches => "regexp_matches",
             Self::RegexpFullMatch => "regexp_full_match",
             Self::RegexpExtract => "regexp_extract",
+            Self::RegexpReplace => "regexp_replace",
+            Self::RegexpExtractAll => "regexp_extract_all",
             Self::EpochMs => "epoch_ms",
             Self::ToTimestamp => "to_timestamp",
             Self::MakeTimestamp => "make_timestamp",
@@ -539,6 +549,8 @@ impl ScalarFunction {
             Self::JsonExtract | Self::JsonExtractString => (2, 2),
             Self::RegexpMatches | Self::RegexpFullMatch => (2, 3),
             Self::RegexpExtract => (2, 4),
+            Self::RegexpReplace => (3, 4),
+            Self::RegexpExtractAll => (2, 4),
             Self::EpochMs | Self::ToTimestamp => (1, 1),
             Self::MakeTimestamp => (1, 6),
             Self::MakeDate => (3, 3),
@@ -670,6 +682,47 @@ impl ScalarFunction {
                     _ => {}
                 }
                 Ok(Type::Varchar)
+            }
+            Self::RegexpReplace => {
+                require_string_argument(self, arguments, 0)?;
+                require_string_argument(self, arguments, 1)?;
+                require_string_argument(self, arguments, 2)?;
+                if let Some(options_type) = arguments.get(3)
+                    && !matches!(options_type, Type::Null | Type::Varchar)
+                {
+                    return Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 3,
+                        ty: *options_type,
+                    });
+                }
+                Ok(Type::Varchar)
+            }
+            Self::RegexpExtractAll => {
+                require_string_argument(self, arguments, 0)?;
+                require_string_argument(self, arguments, 1)?;
+                if let Some(argument) = arguments.get(2)
+                    && !matches!(
+                        argument,
+                        Type::Int32 | Type::Int64 | Type::Int128 | Type::Null
+                    )
+                {
+                    return Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 2,
+                        ty: *argument,
+                    });
+                }
+                if let Some(argument) = arguments.get(3)
+                    && !matches!(argument, Type::Varchar | Type::Null)
+                {
+                    return Err(TypeError::UnsupportedScalarArgument {
+                        function: self.name(),
+                        index: 3,
+                        ty: *argument,
+                    });
+                }
+                Ok(Type::List(ListElement::Varchar))
             }
             Self::EpochMs => {
                 // 日時を渡すとマイクロ秒のエポック値を返し、整数を渡すとミリ秒として
@@ -1340,6 +1393,111 @@ impl ScalarFunction {
                 }
                 match regex_functions::regexp_extract(input, pattern, group as usize, options) {
                     Ok(value) => Ok(Value::Varchar(value)),
+                    Err(error) => Err(ExecError::new(
+                        ExecErrorKind::InvalidInput,
+                        error.to_string(),
+                    )),
+                }
+            }
+            Self::RegexpReplace => {
+                let Some(input) = string_argument(self, arguments, 0)? else {
+                    return Ok(Value::Null);
+                };
+                let Some(pattern) = string_argument(self, arguments, 1)? else {
+                    return Ok(Value::Null);
+                };
+                let Some(replacement) = string_argument(self, arguments, 2)? else {
+                    return Ok(Value::Null);
+                };
+                let options = match arguments.get(3) {
+                    None => "",
+                    Some(Value::Null) => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::InvalidInput,
+                            "regex options field must not be null",
+                        ));
+                    }
+                    Some(Value::Varchar(options)) => options.as_str(),
+                    Some(other) => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::Type,
+                            format!(
+                                "regex options must be a string: function={}, actual={}",
+                                self.name(),
+                                other.data_type()
+                            ),
+                        ));
+                    }
+                };
+                match regex_functions::regexp_replace(input, pattern, replacement, options) {
+                    Ok(value) => Ok(Value::Varchar(value)),
+                    Err(error) => Err(ExecError::new(
+                        ExecErrorKind::InvalidInput,
+                        error.to_string(),
+                    )),
+                }
+            }
+            Self::RegexpExtractAll => {
+                let Some(input) = string_argument(self, arguments, 0)? else {
+                    return Ok(Value::Null);
+                };
+                let Some(pattern) = string_argument(self, arguments, 1)? else {
+                    return Ok(Value::Null);
+                };
+                let mut group: i128 = 0;
+                let mut options = "";
+                match arguments.len() {
+                    2 => {}
+                    3 => match &arguments[2] {
+                        Value::Null => return Ok(Value::Null),
+                        value => group = integer_argument(self, value, 2)?,
+                    },
+                    4 => {
+                        group = match &arguments[2] {
+                            Value::Null => return Ok(Value::Null),
+                            value => integer_argument(self, value, 2)?,
+                        };
+                        options = match &arguments[3] {
+                            Value::Null => {
+                                return Err(ExecError::new(
+                                    ExecErrorKind::InvalidInput,
+                                    "regex options field must not be null",
+                                ));
+                            }
+                            Value::Varchar(value) => value.as_str(),
+                            other => {
+                                return Err(ExecError::new(
+                                    ExecErrorKind::Type,
+                                    format!(
+                                        "regex options must be a string: function={}, actual={}",
+                                        self.name(),
+                                        other.data_type()
+                                    ),
+                                ));
+                            }
+                        };
+                    }
+                    _ => {
+                        return Err(ExecError::new(
+                            ExecErrorKind::InvalidPlan,
+                            "regexp_extract_all argument count is invalid",
+                        ));
+                    }
+                }
+                match regex_functions::regexp_extract_all(input, pattern, group, options) {
+                    Ok(values) => {
+                        let mut elements = Vec::with_capacity(values.len());
+                        for value in values {
+                            elements.push(match value {
+                                Some(text) => Value::Varchar(text),
+                                None => Value::Null,
+                            });
+                        }
+                        Ok(Value::List {
+                            element_type: ListElement::Varchar,
+                            values: elements,
+                        })
+                    }
                     Err(error) => Err(ExecError::new(
                         ExecErrorKind::InvalidInput,
                         error.to_string(),
@@ -2297,8 +2455,8 @@ mod tests {
         );
         assert_eq!(
             ScalarFunction::from_name("regexp_replace"),
-            None,
-            "未実装の関数は解決しない"
+            Some(ScalarFunction::RegexpReplace),
+            "regexp_replace を解決する"
         );
     }
 

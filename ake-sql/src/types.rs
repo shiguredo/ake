@@ -2,6 +2,99 @@
 
 use core::fmt;
 
+/// リストの要素型。
+///
+/// Ake の型は `Copy` を保つため、リストの要素はネストしないスカラー型に限る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListElement {
+    /// 型のない NULL。
+    Null,
+    /// 真偽値。
+    Boolean,
+    /// 32 bit の符号付き整数。
+    Int32,
+    /// 64 bit の符号付き整数。
+    Int64,
+    /// 128 bit の符号付き整数 (HUGEINT)。
+    Int128,
+    /// 32 bit の浮動小数点。
+    Float32,
+    /// 64 bit の浮動小数点。
+    Float64,
+    /// 固定小数点。
+    Decimal {
+        /// 全体の桁数。
+        precision: u8,
+        /// 小数部の桁数。
+        scale: u8,
+    },
+    /// 可変長の文字列。
+    Varchar,
+    /// バイト列。
+    Binary,
+    /// タイムゾーンを持たない日時。
+    Timestamp,
+    /// タイムゾーン付きの日時。
+    Timestamptz,
+    /// 日付。
+    Date,
+    /// 時刻。
+    Time,
+    /// 時間間隔。
+    Interval,
+}
+
+impl ListElement {
+    /// 要素型を通常の型へ戻す。
+    pub fn to_type(self) -> Type {
+        match self {
+            Self::Null => Type::Null,
+            Self::Boolean => Type::Boolean,
+            Self::Int32 => Type::Int32,
+            Self::Int64 => Type::Int64,
+            Self::Int128 => Type::Int128,
+            Self::Float32 => Type::Float32,
+            Self::Float64 => Type::Float64,
+            Self::Decimal { precision, scale } => Type::Decimal { precision, scale },
+            Self::Varchar => Type::Varchar,
+            Self::Binary => Type::Binary,
+            Self::Timestamp => Type::Timestamp,
+            Self::Timestamptz => Type::Timestamptz,
+            Self::Date => Type::Date,
+            Self::Time => Type::Time,
+            Self::Interval => Type::Interval,
+        }
+    }
+
+    /// 通常の型から要素型を作る。リストの要素にできない型は `None` を返す。
+    pub fn from_type(ty: Type) -> Option<Self> {
+        match ty {
+            Type::Null => Some(Self::Null),
+            Type::Boolean => Some(Self::Boolean),
+            Type::Int32 => Some(Self::Int32),
+            Type::Int64 => Some(Self::Int64),
+            Type::Int128 => Some(Self::Int128),
+            Type::Float32 => Some(Self::Float32),
+            Type::Float64 => Some(Self::Float64),
+            Type::Decimal { precision, scale } => Some(Self::Decimal { precision, scale }),
+            Type::Varchar => Some(Self::Varchar),
+            Type::Binary => Some(Self::Binary),
+            Type::Timestamp => Some(Self::Timestamp),
+            Type::Timestamptz => Some(Self::Timestamptz),
+            Type::Date => Some(Self::Date),
+            Type::Time => Some(Self::Time),
+            Type::Interval => Some(Self::Interval),
+            Type::List(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for ListElement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_type())
+    }
+}
+
 /// SQL の式と列の型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
@@ -38,6 +131,8 @@ pub enum Type {
     Time,
     /// 時間間隔。暦月、暦日、マイクロ秒を別々に持つ。
     Interval,
+    /// リスト。要素型はネストしないスカラー型。
+    List(ListElement),
     /// 型のない NULL。
     Null,
 }
@@ -94,6 +189,7 @@ impl fmt::Display for Type {
             Self::Date => f.write_str("DATE"),
             Self::Time => f.write_str("TIME"),
             Self::Interval => f.write_str("INTERVAL"),
+            Self::List(element) => write!(f, "{element}[]"),
             Self::Null => f.write_str("NULL"),
         }
     }
@@ -103,7 +199,7 @@ impl fmt::Display for Type {
 mod tests {
     use alloc::string::ToString;
 
-    use super::Type;
+    use super::{ListElement, Type};
 
     #[test]
     fn numeric_predicates_match_the_type_family() {
@@ -179,5 +275,10 @@ mod tests {
         );
         assert_eq!(Type::Boolean.to_string(), "BOOLEAN", "BOOLEAN と表示する");
         assert_eq!(Type::Null.to_string(), "NULL", "NULL と表示する");
+        assert_eq!(
+            Type::List(ListElement::Int32).to_string(),
+            "INTEGER[]",
+            "リストは要素型に [] を付けて表示する"
+        );
     }
 }

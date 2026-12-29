@@ -116,6 +116,53 @@ pub fn extract_json(input: &str, path: &str) -> Result<Option<String>, JsonFunct
     Ok(Some(compact_json(value)?))
 }
 
+/// JSON 配列の要素。
+///
+/// 配列を SQL のリストへ変換するときに、JSON の値の種類を保って渡す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonArrayElement {
+    /// JSON の `null`。
+    Null,
+    /// JSON の文字列。引用符を外してエスケープを展開した値。
+    String(String),
+    /// JSON の数値。元の表記。
+    Number(String),
+    /// JSON の真偽値。
+    Boolean(bool),
+    /// JSON のオブジェクトまたは配列。空白を含まない JSON 表記。
+    Json(String),
+}
+
+/// JSON のテキストから配列の要素を取り出す。
+///
+/// 入力が配列でない場合と、JSON として解釈できない場合はエラーにする。
+pub fn extract_array(input: &str) -> Result<Vec<JsonArrayElement>, JsonFunctionError> {
+    let json = RawJson::parse(input)?;
+    if !json.value().kind().is_array() {
+        return Err(JsonFunctionError::InvalidJson(String::from(
+            "expected a JSON array",
+        )));
+    }
+    let mut elements = Vec::new();
+    for value in json.value().to_array()? {
+        let element = match value.kind() {
+            JsonValueKind::Null => JsonArrayElement::Null,
+            JsonValueKind::String => {
+                JsonArrayElement::String(value.to_unquoted_string_str()?.into_owned())
+            }
+            JsonValueKind::Boolean => JsonArrayElement::Boolean(compact_json(value)? == "true"),
+            JsonValueKind::Integer | JsonValueKind::Float => {
+                JsonArrayElement::Number(compact_json(value)?)
+            }
+            JsonValueKind::Array | JsonValueKind::Object => {
+                JsonArrayElement::Json(compact_json(value)?)
+            }
+        };
+        elements.push(element);
+    }
+    Ok(elements)
+}
+
 /// パスを解析する。
 ///
 /// 先頭が `$` なら JSONPath、`/` なら JSON Pointer、それ以外は単一のオブジェクトキーとして

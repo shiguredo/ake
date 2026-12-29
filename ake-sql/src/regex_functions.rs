@@ -5,11 +5,14 @@
 use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::fmt;
 
 use regex::{Regex, RegexBuilder};
 
 /// 正規表現関数の評価で起きたエラー。
+// エラーの種類を名前で区別するため、同じ接頭辞を保つ。
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegexFunctionError {
     /// 正規表現のパターンをコンパイルできない。文字列は英語のエラーメッセージ。
@@ -17,6 +20,10 @@ pub enum RegexFunctionError {
     /// オプション文字列に、この関数では使えない文字や解釈できない文字が含まれる。
     /// 文字列は英語のエラーメッセージ。
     InvalidOptions(String),
+    /// 置換文字列のエスケープやグループ参照が不正。文字列は英語のエラーメッセージ。
+    InvalidReplacement(String),
+    /// キャプチャグループの指定が範囲外。文字列は英語のエラーメッセージ。
+    InvalidGroup(String),
 }
 
 impl fmt::Display for RegexFunctionError {
@@ -24,6 +31,8 @@ impl fmt::Display for RegexFunctionError {
         match self {
             Self::InvalidPattern(message) => f.write_str(message),
             Self::InvalidOptions(message) => f.write_str(message),
+            Self::InvalidReplacement(message) => f.write_str(message),
+            Self::InvalidGroup(message) => f.write_str(message),
         }
     }
 }
@@ -38,6 +47,10 @@ struct RegexOptions {
     dot_matches_new_line: bool,
     /// パターンを正規表現ではなくリテラル文字列として扱う。
     literal: bool,
+    /// 一致したすべての箇所を置換する。
+    global: bool,
+    /// 一致しない場合は入力をそのまま返す。
+    keep: bool,
 }
 
 /// オプション文字列を解釈する。
@@ -45,11 +58,17 @@ struct RegexOptions {
 /// DuckDB 2.0.1 の `ParseRegexOptions` に合わせる。`c` と `i`、`s` と `m`/`n`/`p` は
 /// 後から出た文字の指定が勝つ。`g` は `regexp_replace` 専用、`k` は
 /// `regexp_extract` 専用であり、この 2 関数では使えないためエラーにする。
-fn parse_options(options: &str) -> Result<RegexOptions, RegexFunctionError> {
+fn parse_options(
+    options: &str,
+    allow_global: bool,
+    allow_keep: bool,
+) -> Result<RegexOptions, RegexFunctionError> {
     let mut parsed = RegexOptions {
         case_insensitive: false,
         dot_matches_new_line: false,
         literal: false,
+        global: false,
+        keep: false,
     };
     for ch in options.chars() {
         match ch {
@@ -62,11 +81,13 @@ fn parse_options(options: &str) -> Result<RegexOptions, RegexFunctionError> {
             // 後から s が来た場合に s が勝つよう、ここで false に戻す。
             'm' | 'n' | 'p' => parsed.dot_matches_new_line = false,
             's' => parsed.dot_matches_new_line = true,
+            'g' if allow_global => parsed.global = true,
             'g' => {
                 return Err(RegexFunctionError::InvalidOptions(String::from(
                     "option 'g' (global replace) is only valid for regexp_replace",
                 )));
             }
+            'k' if allow_keep => parsed.keep = true,
             'k' => {
                 return Err(RegexFunctionError::InvalidOptions(String::from(
                     "option 'k' (keep input on no match) is only valid for regexp_extract",
@@ -128,7 +149,7 @@ pub fn regexp_matches(
     pattern: &str,
     options: &str,
 ) -> Result<bool, RegexFunctionError> {
-    let options = parse_options(options)?;
+    let options = parse_options(options, false, false)?;
     let regex = compile(pattern, &options, false)?;
     Ok(regex.is_match(input))
 }
@@ -146,7 +167,7 @@ pub fn regexp_full_match(
     pattern: &str,
     options: &str,
 ) -> Result<bool, RegexFunctionError> {
-    let options = parse_options(options)?;
+    let options = parse_options(options, false, false)?;
     let regex = compile(pattern, &options, true)?;
     Ok(regex.is_match(input))
 }
@@ -163,10 +184,14 @@ pub fn regexp_extract(
     group: usize,
     options: &str,
 ) -> Result<String, RegexFunctionError> {
-    let options = parse_options(options)?;
+    let options = parse_options(options, false, true)?;
     let regex = compile(pattern, &options, false)?;
     let Some(captures) = regex.captures(input) else {
-        return Ok(String::new());
+        return if options.keep {
+            Ok(input.to_string())
+        } else {
+            Ok(String::new())
+        };
     };
     Ok(captures
         .get(group)
@@ -174,11 +199,160 @@ pub fn regexp_extract(
         .unwrap_or_default())
 }
 
+/// 置換文字列の要素。
+enum ReplacementPart {
+    /// そのまま出力する文字列。
+    Text(String),
+    /// 指定したキャプチャグループの値。
+    Group(usize),
+}
+
+/// 置換文字列を解析する。
+///
+/// DuckDB と同じく、`\0` から `\9` はキャプチャグループ、`\\` はバックスラッシュ
+/// 1 個として扱う。`$` はリテラルであり、`\` の後ろが数字でも `\` でもない場合や、
+/// 末尾に `\` が残る場合はエラーにする。存在しないグループを参照する場合もエラーにする。
+fn parse_replacement(
+    replacement: &str,
+    captures_len: usize,
+) -> Result<Vec<ReplacementPart>, RegexFunctionError> {
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut chars = replacement.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            text.push(ch);
+            continue;
+        }
+        let Some(escaped) = chars.next() else {
+            return Err(RegexFunctionError::InvalidReplacement(String::from(
+                "replacement string ends with a backslash",
+            )));
+        };
+        if escaped == '\\' {
+            text.push('\\');
+            continue;
+        }
+        let Some(digit) = escaped.to_digit(10) else {
+            return Err(RegexFunctionError::InvalidReplacement(format!(
+                "invalid replacement escape: \\{escaped}"
+            )));
+        };
+        let group = digit as usize;
+        if group >= captures_len {
+            return Err(RegexFunctionError::InvalidReplacement(format!(
+                "replacement references a missing group: group={group}"
+            )));
+        }
+        if !text.is_empty() {
+            parts.push(ReplacementPart::Text(core::mem::take(&mut text)));
+        }
+        parts.push(ReplacementPart::Group(group));
+    }
+    if !text.is_empty() {
+        parts.push(ReplacementPart::Text(text));
+    }
+    Ok(parts)
+}
+
+/// 置換文字列を、一致した範囲に展開する。
+fn expand_replacement(
+    captures: &regex::Captures<'_>,
+    parts: &[ReplacementPart],
+    output: &mut String,
+) {
+    for part in parts {
+        match part {
+            ReplacementPart::Text(text) => output.push_str(text),
+            ReplacementPart::Group(group) => {
+                if let Some(matched) = captures.get(*group) {
+                    output.push_str(matched.as_str());
+                }
+            }
+        }
+    }
+}
+
+/// 正規表現の一致を置換する。
+///
+/// DuckDB 2.0.1 の `regexp_replace` と同じく、`g` オプションがない場合は最初の
+/// 一致だけを置換する。置換文字列の `\1` などはキャプチャグループとして展開し、
+/// `$1` はリテラルとして扱う。一致しない場合は入力をそのまま返す。
+pub fn regexp_replace(
+    input: &str,
+    pattern: &str,
+    replacement: &str,
+    options: &str,
+) -> Result<String, RegexFunctionError> {
+    let options = parse_options(options, true, false)?;
+    let regex = compile(pattern, &options, false)?;
+    let parts = parse_replacement(replacement, regex.captures_len())?;
+    let mut output = String::with_capacity(input.len());
+    if options.global {
+        let mut last_end = 0usize;
+        for captures in regex.captures_iter(input) {
+            let Some(matched) = captures.get(0) else {
+                continue;
+            };
+            output.push_str(&input[last_end..matched.start()]);
+            expand_replacement(&captures, &parts, &mut output);
+            last_end = matched.end();
+        }
+        output.push_str(&input[last_end..]);
+    } else if let Some(captures) = regex.captures(input) {
+        let Some(matched) = captures.get(0) else {
+            return Ok(input.to_string());
+        };
+        output.push_str(&input[..matched.start()]);
+        expand_replacement(&captures, &parts, &mut output);
+        output.push_str(&input[matched.end()..]);
+    } else {
+        output.push_str(input);
+    }
+    Ok(output)
+}
+
+/// 正規表現に一致したキャプチャグループをすべて取り出す。
+///
+/// DuckDB 2.0.1 の `regexp_extract_all` と同じく、一致しない場合は空のベクタを返す。
+/// 指定したグループが一致に参加しなかった箇所は `None` になる。負のグループは
+/// 空のベクタを返す。存在しないグループを指定した場合はエラーにする。
+pub fn regexp_extract_all(
+    input: &str,
+    pattern: &str,
+    group: i128,
+    options: &str,
+) -> Result<Vec<Option<String>>, RegexFunctionError> {
+    let options = parse_options(options, false, false)?;
+    let regex = compile(pattern, &options, false)?;
+    if group < 0 {
+        return Ok(Vec::new());
+    }
+    let group = usize::try_from(group).map_err(|_| {
+        RegexFunctionError::InvalidGroup(format!("regex group is out of range: group={group}"))
+    })?;
+    if group >= regex.captures_len() {
+        return Err(RegexFunctionError::InvalidGroup(format!(
+            "regex group does not exist: group={group}"
+        )));
+    }
+    let mut output = Vec::new();
+    for captures in regex.captures_iter(input) {
+        output.push(
+            captures
+                .get(group)
+                .map(|matched| matched.as_str().to_string()),
+        );
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::format;
     use alloc::string::String;
+    use alloc::vec;
 
     #[test]
     fn partial_match_differs_from_full_match() {
@@ -823,6 +997,151 @@ mod tests {
             regexp_extract("abc", "(a)(b)", 2, ""),
             Ok(String::from("b")),
             "2 番目のグループを取り出すこと"
+        );
+        assert_eq!(
+            regexp_extract("abc", "z", 0, "k"),
+            Ok(String::from("abc")),
+            "オプション k は一致しない場合に入力を返すこと"
+        );
+        assert_eq!(
+            regexp_extract("abc", "b", 0, "k"),
+            Ok(String::from("b")),
+            "オプション k は一致する場合は一致した値を返すこと"
+        );
+    }
+
+    #[test]
+    fn regexp_replace_replaces_first_match_by_default() {
+        // 既定では最初の 1 件だけを置換し、g で全件を置換する
+        assert_eq!(
+            regexp_replace("hello", "[lo]", "-", ""),
+            Ok(String::from("he-lo")),
+            "最初の 1 件だけを置換すること"
+        );
+        assert_eq!(
+            regexp_replace("hello", "[lo]", "-", "g"),
+            Ok(String::from("he---")),
+            "g で全件を置換すること"
+        );
+        assert_eq!(
+            regexp_replace("hello", "z", "-", "g"),
+            Ok(String::from("hello")),
+            "一致しない場合は入力をそのまま返すこと"
+        );
+        assert_eq!(
+            regexp_replace("abc", "", "-", "g"),
+            Ok(String::from("-a-b-c-")),
+            "空パターンの全置換で各位置を置換すること"
+        );
+        assert_eq!(
+            regexp_replace("ABC", "abc", "x", "i"),
+            Ok(String::from("x")),
+            "オプション i で大文字小文字を無視すること"
+        );
+    }
+
+    #[test]
+    fn regexp_replace_expands_duckdb_style_groups() {
+        // 置換文字列の \0 から \9 をグループとして展開し、$ はリテラルとして扱う
+        assert_eq!(
+            regexp_replace("abc", "(a)(b)", r"\2\1", ""),
+            Ok(String::from("bac")),
+            "グループを並べ替えて展開すること"
+        );
+        assert_eq!(
+            regexp_replace("abc", "(a)?b", r"\1", ""),
+            Ok(String::from("ac")),
+            "参加しなかったグループは空文字列になること"
+        );
+        assert_eq!(
+            regexp_replace("abc", "b", r"\0", ""),
+            Ok(String::from("abc")),
+            "グループ 0 は一致した全体になること"
+        );
+        assert_eq!(
+            regexp_replace("abc", "b", "$1", ""),
+            Ok(String::from("a$1c")),
+            "$1 は展開せずリテラルとして扱うこと"
+        );
+        assert_eq!(
+            regexp_replace("abc", "(b)", r"\10", ""),
+            Ok(String::from("ab0c")),
+            "\\10 はグループ 1 と文字 0 になること"
+        );
+        assert_eq!(
+            regexp_replace("abc", "b", r"\\", ""),
+            Ok(String::from("a\\c")),
+            "\\\\ はバックスラッシュ 1 個になること"
+        );
+    }
+
+    #[test]
+    fn regexp_replace_rejects_invalid_replacements() {
+        // 不正な置換文字列と、存在しないグループへの参照を拒否する
+        for (input, pattern, replacement) in [
+            ("abc", "b", r"x\"),
+            ("abc", "b", r"\x"),
+            ("abc", "(b)", r"\2"),
+        ] {
+            let error =
+                regexp_replace(input, pattern, replacement, "").expect_err("置換文字列が不正");
+            assert!(
+                matches!(error, RegexFunctionError::InvalidReplacement(_)),
+                "InvalidReplacement を返す: input={input}, pattern={pattern}, replacement={replacement}"
+            );
+        }
+        // 一致しない入力でも、存在しないグループへの参照は検証する
+        assert!(
+            matches!(
+                regexp_replace("zzz", "b", r"\1", ""),
+                Err(RegexFunctionError::InvalidReplacement(_))
+            ),
+            "一致しない入力でも参照を検証すること"
+        );
+        // g は regexp_replace だけで使い、k は使えない
+        assert_eq!(
+            regexp_replace("abc", "b", "x", "k"),
+            Err(RegexFunctionError::InvalidOptions(String::from(
+                "option 'k' (keep input on no match) is only valid for regexp_extract"
+            ))),
+            "k を拒否すること"
+        );
+    }
+
+    #[test]
+    fn regexp_extract_all_returns_all_matches() {
+        // 一致したグループをすべて取り出し、参加しないグループは None にする
+        assert_eq!(
+            regexp_extract_all("Peter: 33, Paul:14", r"(\w+):\s*(\d+)", 2, ""),
+            Ok(vec![Some(String::from("33")), Some(String::from("14"))]),
+            "グループ 2 をすべて取り出すこと"
+        );
+        assert_eq!(
+            regexp_extract_all("abc", r"[0-9]", 0, ""),
+            Ok(Vec::new()),
+            "一致しない場合は空になること"
+        );
+        assert_eq!(
+            regexp_extract_all("42", r"(\d)?", 1, ""),
+            Ok(vec![Some(String::from("4")), Some(String::from("2"))]),
+            "連続する数字をすべて取り出すこと"
+        );
+        assert_eq!(
+            regexp_extract_all("4", r"(x)?(4)", 1, ""),
+            Ok(vec![None]),
+            "参加しなかったグループは None になること"
+        );
+        assert_eq!(
+            regexp_extract_all("abc", "a", -1, ""),
+            Ok(Vec::new()),
+            "負のグループは空になること"
+        );
+        assert!(
+            matches!(
+                regexp_extract_all("abc", "a", 10, ""),
+                Err(RegexFunctionError::InvalidGroup(_))
+            ),
+            "存在しないグループはエラーになること"
         );
     }
 }

@@ -185,6 +185,28 @@ function akeValueAt(column: QueryColumn, index: number): unknown {
       }
       return value;
     }
+    case "decimal": {
+      if (!Array.isArray(values)) {
+        throw new TypeError(`unexpected decimal column values: column=${column.name}`);
+      }
+      const value: unknown = values[index];
+      if (typeof value !== "string") {
+        throw new TypeError(`unexpected decimal value: column=${column.name}`);
+      }
+      // スケールを保った 10 進の文字列
+      return value;
+    }
+    case "list": {
+      if (!Array.isArray(values)) {
+        throw new TypeError(`unexpected list column values: column=${column.name}`);
+      }
+      const value: unknown = values[index];
+      if (typeof value !== "string") {
+        throw new TypeError(`unexpected list value: column=${column.name}`);
+      }
+      // JSON の配列の文字列
+      return value;
+    }
     case "int128": {
       if (!Array.isArray(values)) {
         throw new TypeError(`unexpected int128 column values: column=${column.name}`);
@@ -337,6 +359,20 @@ function duckValueOf(type: QueryColumnType, column: string, value: unknown): unk
       // マイクロ秒が失われる。比較するときは CAST(interval AS VARCHAR) を使う。
       throw new Error(
         `DuckDB-Wasm の interval は直接比較できないため CAST(... AS VARCHAR) を使う: column=${column}`,
+      );
+    }
+    case "decimal": {
+      // DuckDB-Wasm の Arrow の decimal はスケールを失う場合がある。
+      // 比較するときは CAST(... AS VARCHAR) を使う。
+      throw new Error(
+        `DuckDB-Wasm の decimal は直接比較できないため CAST(... AS VARCHAR) を使う: column=${column}`,
+      );
+    }
+    case "list": {
+      // DuckDB-Wasm の LIST は Arrow の list として返り、Ake の JSON 文字列と
+      // 表現が異なる。比較するときは UNNEST するか CAST(... AS VARCHAR) を使う。
+      throw new Error(
+        `DuckDB-Wasm の list は直接比較できないため UNNEST するか CAST(... AS VARCHAR) を使う: column=${column}`,
       );
     }
     case "string": {

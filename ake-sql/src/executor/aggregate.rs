@@ -10,6 +10,7 @@ use hashbrown::{HashMap, HashSet};
 
 use crate::aggregate::AggregateFunction;
 use crate::batch::Batch;
+use crate::decimal::{Decimal, DecimalError};
 use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::interval::Interval;
 use crate::plan::{AggregateCall, BoundExpr, LogicalPlan};
@@ -159,27 +160,28 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
                 sum: 0.0,
                 has_value: false,
             }),
-            Some(Type::Decimal { .. })
-            | Some(Type::Varchar)
+            Some(Type::Decimal { .. }) => Ok(AggregateState::SumDecimal { sum: None }),
+            Some(Type::Varchar)
             | Some(Type::Binary)
             | Some(Type::Timestamp)
             | Some(Type::Timestamptz)
             | Some(Type::Date)
             | Some(Type::Time)
-            | Some(Type::Interval) => Err(ExecError::new(
+            | Some(Type::Interval)
+            | Some(Type::List(_)) => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported sum argument",
             )),
         },
         AggregateFunction::Min => match argument_type {
-            None | Some(Type::Decimal { .. }) => Err(ExecError::new(
+            None | Some(Type::List(_)) => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported min argument",
             )),
             Some(_) => Ok(AggregateState::Min { value: None }),
         },
         AggregateFunction::Max => match argument_type {
-            None | Some(Type::Decimal { .. }) => Err(ExecError::new(
+            None | Some(Type::List(_)) => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported max argument",
             )),
@@ -204,35 +206,78 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
             | Some(Type::Timestamp)
             | Some(Type::Timestamptz)
             | Some(Type::Date)
-            | Some(Type::Time) => Err(ExecError::new(
+            | Some(Type::Time)
+            | Some(Type::List(_)) => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported avg argument",
             )),
         },
         AggregateFunction::ArgMax => match argument_types.as_slice() {
-            [arg_type, value_type] if !arg_type.is_decimal() && !value_type.is_decimal() => {
-                Ok(AggregateState::ArgMax {
-                    arg: None,
-                    value: None,
-                })
-            }
+            [_, _] => Ok(AggregateState::ArgMax {
+                arg: None,
+                value: None,
+            }),
             _ => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported arg_max argument",
             )),
         },
         AggregateFunction::ArgMin => match argument_types.as_slice() {
-            [arg_type, value_type] if !arg_type.is_decimal() && !value_type.is_decimal() => {
-                Ok(AggregateState::ArgMin {
-                    arg: None,
-                    value: None,
-                })
-            }
+            [_, _] => Ok(AggregateState::ArgMin {
+                arg: None,
+                value: None,
+            }),
             _ => Err(ExecError::new(
                 ExecErrorKind::Unsupported,
                 "unsupported arg_min argument",
             )),
         },
+        AggregateFunction::Median => match argument_type {
+            Some(Type::Int32) | Some(Type::Int64) | Some(Type::Int128) | Some(Type::Float32)
+            | Some(Type::Float64) | Some(Type::Null) | None => Ok(AggregateState::Quantile {
+                samples: Vec::new(),
+                position: 0.5,
+                method: QuantileMethod::Continuous,
+                data_type: call.data_type,
+            }),
+            Some(_) => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported median argument",
+            )),
+        },
+        AggregateFunction::QuantileCont | AggregateFunction::QuantileDisc => {
+            let position = match call.arguments.get(1) {
+                Some(BoundExpr::Literal {
+                    value: Value::Float64(position),
+                }) => *position,
+                _ => {
+                    return Err(ExecError::new(
+                        ExecErrorKind::InvalidPlan,
+                        "quantile position is not a literal",
+                    ));
+                }
+            };
+            let method = if call.function == AggregateFunction::QuantileDisc {
+                QuantileMethod::Discrete
+            } else {
+                QuantileMethod::Continuous
+            };
+            match argument_type {
+                Some(Type::Int32) | Some(Type::Int64) | Some(Type::Int128)
+                | Some(Type::Float32) | Some(Type::Float64) | Some(Type::Null) | None => {
+                    Ok(AggregateState::Quantile {
+                        samples: Vec::new(),
+                        position,
+                        method,
+                        data_type: call.data_type,
+                    })
+                }
+                Some(_) => Err(ExecError::new(
+                    ExecErrorKind::Unsupported,
+                    "unsupported quantile argument",
+                )),
+            }
+        }
     }?;
     if call.distinct {
         Ok(AggregateState::Distinct {
@@ -265,6 +310,11 @@ pub(super) enum AggregateState {
         sum: f64,
         /// 値が 1 つ以上あったかどうか。
         has_value: bool,
+    },
+    /// DECIMAL の sum。
+    SumDecimal {
+        /// 合計。値が 1 つもなければ `None`。
+        sum: Option<Decimal>,
     },
     /// 最小値。
     Min {
@@ -318,6 +368,26 @@ pub(super) enum AggregateState {
         /// すでに見た値。
         seen: HashSet<ValueKey>,
     },
+    /// 分位点。
+    Quantile {
+        /// NULL を除いた入力値。
+        samples: Vec<Value>,
+        /// 分位点。0 から 1、または -1 から 1。
+        position: f64,
+        /// 補間の有無。
+        method: QuantileMethod,
+        /// 結果の型。
+        data_type: Type,
+    },
+}
+
+/// 分位点の計算方法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QuantileMethod {
+    /// 隣接する値の間を線形補間する。
+    Continuous,
+    /// 入力にある値をそのまま選ぶ。
+    Discrete,
 }
 
 impl AggregateState {
@@ -354,6 +424,26 @@ impl AggregateState {
             {
                 *sum += value_to_f64(value)?;
                 *has_value = true;
+            }
+            Self::SumDecimal { sum }
+                if let Some(value) = values.first()
+                    && !value.is_null() =>
+            {
+                let Value::Decimal(decimal) = value else {
+                    return Err(ExecError::new(
+                        ExecErrorKind::Type,
+                        format!("decimal required for sum: actual={}", value.data_type()),
+                    ));
+                };
+                let decimal =
+                    Decimal::new(decimal.value(), Decimal::MAX_PRECISION, decimal.scale())
+                        .map_err(decimal_aggregate_error)?;
+                *sum = Some(match *sum {
+                    Some(current) => current
+                        .add(decimal, Decimal::MAX_PRECISION)
+                        .map_err(decimal_aggregate_error)?,
+                    None => decimal,
+                });
             }
             Self::Min { value: current }
                 if let Some(value) = values.first()
@@ -452,6 +542,13 @@ impl AggregateState {
                     .checked_add(1)
                     .ok_or_else(|| ExecError::new(ExecErrorKind::Overflow, "avg count overflow"))?;
             }
+            Self::Quantile { samples, .. } => {
+                if let Some(value) = values.first()
+                    && !value.is_null()
+                {
+                    samples.push(value.clone());
+                }
+            }
             Self::Distinct { inner, seen } => {
                 if values.is_empty() {
                     inner.update(values)?;
@@ -485,6 +582,7 @@ impl AggregateState {
                     Value::Null
                 }
             }
+            Self::SumDecimal { sum } => sum.map(Value::Decimal).unwrap_or(Value::Null),
             Self::Min { value } | Self::Max { value } => value.clone().unwrap_or(Value::Null),
             Self::ArgMax { arg, .. } | Self::ArgMin { arg, .. } => {
                 arg.clone().unwrap_or(Value::Null)
@@ -513,9 +611,95 @@ impl AggregateState {
                     Value::Interval(interval_average(*sum, *count))
                 }
             }
+            Self::Quantile {
+                samples,
+                position,
+                method,
+                data_type,
+            } => quantile_result(samples, *position, *method, *data_type),
             Self::Distinct { inner, .. } => inner.result(),
         }
     }
+}
+
+/// 分位点の結果を計算する。
+///
+/// 空の場合は NULL を返す。補間ありの分位点は `p * (n - 1)` の位置を線形補間し、
+/// 補間なしの分位点は `ceil(p * n) - 1` 番目を選ぶ。位置が負の場合は、補間ありは
+/// `1 + p` の位置に読み替え、補間なしは降順で同じ位置を選ぶ。
+fn quantile_result(
+    samples: &[Value],
+    position: f64,
+    method: QuantileMethod,
+    data_type: Type,
+) -> Value {
+    if samples.is_empty() {
+        return Value::Null;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(compare_non_null_values);
+    match method {
+        QuantileMethod::Discrete => {
+            let p = position.abs().min(1.0);
+            let product = p * sorted.len() as f64;
+            let truncated = product as usize;
+            let ceiling = if product == truncated as f64 {
+                truncated
+            } else {
+                truncated + 1
+            };
+            let index = ceiling.saturating_sub(1).min(sorted.len() - 1);
+            let selected = if position < 0.0 {
+                &sorted[sorted.len() - 1 - index]
+            } else {
+                &sorted[index]
+            };
+            selected.clone()
+        }
+        QuantileMethod::Continuous => {
+            let p = if position < 0.0 {
+                1.0 + position
+            } else {
+                position
+            };
+            let p = p.clamp(0.0, 1.0);
+            let index = p * (sorted.len() - 1) as f64;
+            let lower = index as usize;
+            let upper = if index == lower as f64 {
+                lower
+            } else {
+                lower + 1
+            };
+            let fraction = index - lower as f64;
+            let left = numeric_value_as_f64(&sorted[lower]);
+            let right = numeric_value_as_f64(&sorted[upper]);
+            let value = left + (right - left) * fraction;
+            match data_type {
+                Type::Float32 => Value::Float32(value as f32),
+                _ => Value::Float64(value),
+            }
+        }
+    }
+}
+
+/// 分位点の計算で使う数値へ変換する。
+fn numeric_value_as_f64(value: &Value) -> f64 {
+    match value {
+        Value::Int32(value) => f64::from(*value),
+        Value::Int64(value) => *value as f64,
+        Value::Int128(value) => *value as f64,
+        Value::Float32(value) => f64::from(*value),
+        Value::Float64(value) => *value,
+        _ => 0.0,
+    }
+}
+
+/// DECIMAL の集計で起きたエラーを実行時エラーにする。
+fn decimal_aggregate_error(error: DecimalError) -> ExecError {
+    ExecError::new(
+        ExecErrorKind::Overflow,
+        format!("decimal aggregate overflow: {error}"),
+    )
 }
 
 /// INTERVAL の平均を DuckDB 2.0.1 の手順で計算する。

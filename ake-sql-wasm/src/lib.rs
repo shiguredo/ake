@@ -113,6 +113,9 @@ fn collect_table_factor_names(
         TableFactor::Unpivot { source, .. } => {
             collect_table_factor_names(source, cte_names, names, seen);
         }
+        TableFactor::Unnest { expression, .. } => {
+            collect_expr_table_names(expression, cte_names, names, seen);
+        }
     }
 }
 
@@ -132,6 +135,11 @@ fn collect_expr_table_names(
             collect_select_table_names(select, cte_names, names, seen);
         }
         Expr::Column { .. } | Expr::Literal { .. } | Expr::CurrentTime { .. } => {}
+        Expr::List { elements, .. } => {
+            for element in elements {
+                collect_expr_table_names(element, cte_names, names, seen);
+            }
+        }
         Expr::Unary { expr, .. } | Expr::Parenthesized { expr, .. } => {
             collect_expr_table_names(expr, cte_names, names, seen);
         }
@@ -301,6 +309,7 @@ fn table_factor_contains_subquery(factor: &TableFactor) -> bool {
         TableFactor::Subquery { .. } => true,
         TableFactor::Table(_) => false,
         TableFactor::Unpivot { source, .. } => table_factor_contains_subquery(source),
+        TableFactor::Unnest { expression, .. } => expr_contains_subquery(expression),
     }
 }
 
@@ -309,6 +318,7 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
     match expr {
         Expr::Subquery { .. } | Expr::InSubquery { .. } | Expr::Exists { .. } => true,
         Expr::Column { .. } | Expr::Literal { .. } | Expr::CurrentTime { .. } => false,
+        Expr::List { elements, .. } => elements.iter().any(expr_contains_subquery),
         Expr::Unary { expr, .. } | Expr::Parenthesized { expr, .. } => expr_contains_subquery(expr),
         Expr::Binary { left, right, .. } => {
             expr_contains_subquery(left) || expr_contains_subquery(right)
@@ -1116,6 +1126,7 @@ impl SqlResult {
             Type::Date => "date",
             Type::Time => "time",
             Type::Interval => "interval",
+            Type::List(_) => "list",
             Type::Null => "null",
         };
         Ok(String::from(name))
@@ -1232,6 +1243,60 @@ impl SqlResult {
         )
     }
 
+    /// DECIMAL のカラムを取り出す。
+    ///
+    /// 値はスケールを保った 10 進の文字列で返す。NULL の行には空文字列を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnDecimal)]
+    pub fn take_column_decimal(&mut self, index: usize) -> Result<Vec<String>, JsError> {
+        let column = self.column_mut(index)?;
+        if !column.data_type.is_decimal() {
+            return Err(JsError::new(&format!(
+                "unexpected column type: expected=decimal, actual={}",
+                column.data_type
+            )));
+        }
+        let values = std::mem::take(&mut column.values);
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Null => output.push(String::new()),
+                Value::Decimal(decimal) => output.push(decimal.to_string()),
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
+    /// リストのカラムを取り出す。
+    ///
+    /// 値は JSON の配列の文字列で返す。NULL の行には空文字列を入れ、
+    /// [`SqlResult::take_column_validity`] の有効フラグで区別する。
+    #[wasm_bindgen(js_name = takeColumnList)]
+    pub fn take_column_list(&mut self, index: usize) -> Result<Vec<String>, JsError> {
+        let column = self.column_mut(index)?;
+        if !matches!(column.data_type, Type::List(_)) {
+            return Err(JsError::new(&format!(
+                "unexpected column type: expected=list, actual={}",
+                column.data_type
+            )));
+        }
+        let values = std::mem::take(&mut column.values);
+        let mut output = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Value::Null => output.push(String::new()),
+                value @ Value::List { .. } => {
+                    let text = ake_sql::value::list_to_json(&value)
+                        .ok_or_else(|| JsError::new("invalid list value"))?;
+                    output.push(text);
+                }
+                other => return Err(unexpected_value(&other)),
+            }
+        }
+        Ok(output)
+    }
+
     /// 32 bit 浮動小数点のカラムを取り出す。
     #[wasm_bindgen(js_name = takeColumnFloat32)]
     pub fn take_column_float32(&mut self, index: usize) -> Result<Vec<f32>, JsError> {
@@ -1319,8 +1384,9 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
+    use ake_sql::decimal::Decimal;
     use ake_sql::interval::Interval;
-    use ake_sql::types::Type;
+    use ake_sql::types::{ListElement, Type};
     use ake_sql::value::Value;
     use nojson::RawJson;
 
@@ -1554,6 +1620,70 @@ mod tests {
                 String::new()
             ],
             "INTERVAL の表記を返し、NULL の行は空文字列にする"
+        );
+    }
+
+    #[test]
+    fn decimal_columns_report_type_and_string_values() {
+        // DECIMAL はスケールを保った文字列として取り出す。NULL の行は空文字列にする
+        let mut result = SqlResult {
+            row_count: 2,
+            columns: vec![SqlResultColumn {
+                name: String::from("rate"),
+                data_type: Type::Decimal {
+                    precision: 4,
+                    scale: 2,
+                },
+                values: vec![
+                    Value::Decimal(Decimal::from_text("12.50").expect("小数として解釈できる")),
+                    Value::Null,
+                ],
+                validity: Some(vec![1, 0]),
+                binary_lengths: None,
+            }],
+        };
+        assert_eq!(
+            result.column_type(0).expect("decimal の型名を取り出せる"),
+            String::from("decimal"),
+            "DECIMAL は decimal と報告する"
+        );
+        assert_eq!(
+            result
+                .take_column_decimal(0)
+                .expect("decimal の値を取り出せる"),
+            vec![String::from("12.50"), String::new()],
+            "DECIMAL の表記を返し、NULL の行は空文字列にする"
+        );
+    }
+
+    #[test]
+    fn list_columns_report_type_and_json_values() {
+        // LIST は JSON の配列の文字列として取り出す。NULL の行は空文字列にする
+        let mut result = SqlResult {
+            row_count: 2,
+            columns: vec![SqlResultColumn {
+                name: String::from("tags"),
+                data_type: Type::List(ListElement::Varchar),
+                values: vec![
+                    Value::List {
+                        element_type: ListElement::Varchar,
+                        values: vec![Value::Varchar(String::from("a")), Value::Null],
+                    },
+                    Value::Null,
+                ],
+                validity: Some(vec![1, 0]),
+                binary_lengths: None,
+            }],
+        };
+        assert_eq!(
+            result.column_type(0).expect("list の型名を取り出せる"),
+            String::from("list"),
+            "LIST は list と報告する"
+        );
+        assert_eq!(
+            result.take_column_list(0).expect("list の値を取り出せる"),
+            vec![String::from("[\"a\",null]"), String::new()],
+            "LIST を JSON の配列で返し、NULL の行は空文字列にする"
         );
     }
 

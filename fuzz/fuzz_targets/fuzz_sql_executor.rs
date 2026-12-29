@@ -359,6 +359,10 @@ fn cell_value(cell: &CellInput, data_type: Type, nullable: bool) -> Value {
             ))
         }
         Type::Null => Value::Null,
+        Type::List(_) => {
+            // 構造化入力の型選択では LIST を生成しないが、網羅性のために扱う。
+            Value::Null
+        }
     }
 }
 
@@ -688,7 +692,8 @@ fn scan_columns(plan: &LogicalPlan) -> Option<&[usize]> {
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => scan_columns(input),
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Unnest { input, .. } => scan_columns(input),
         LogicalPlan::Join { .. } | LogicalPlan::SetOperation { .. } => None,
         LogicalPlan::Subquery { input } => scan_columns(input),
         LogicalPlan::Window { input, .. } => scan_columns(input),

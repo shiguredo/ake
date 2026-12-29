@@ -1,11 +1,12 @@
 //! SQL の値。
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 use crate::decimal::Decimal;
 use crate::interval::Interval;
-use crate::types::Type;
+use crate::types::{ListElement, Type};
 
 /// SQL の値。
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +41,13 @@ pub enum Value {
     Time(i64),
     /// 時間間隔。暦月、暦日、マイクロ秒を別々に持つ。
     Interval(Interval),
+    /// リスト。要素型と行の値を保持する。
+    List {
+        /// 要素型。
+        element_type: ListElement,
+        /// 要素の値。
+        values: Vec<Value>,
+    },
 }
 
 impl Value {
@@ -64,6 +72,7 @@ impl Value {
             Self::Date(_) => Type::Date,
             Self::Time(_) => Type::Time,
             Self::Interval(_) => Type::Interval,
+            Self::List { element_type, .. } => Type::List(*element_type),
         }
     }
 
@@ -73,14 +82,120 @@ impl Value {
     }
 }
 
+/// リストの値を JSON の配列の文字列にする。
+///
+/// 要素は型に合わせて JSON の値にする。有限でない浮動小数点は "NaN" などの
+/// 文字列にする。バイト列は数値の配列にする。リストでない値の場合は `None` を返す。
+pub fn list_to_json(value: &Value) -> Option<String> {
+    let Value::List { values, .. } = value else {
+        return None;
+    };
+    let mut output = String::from("[");
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        push_json_value(&mut output, value);
+    }
+    output.push(']');
+    Some(output)
+}
+
+/// JSON の 1 つの値を書き込む。
+fn push_json_value(output: &mut String, value: &Value) {
+    match value {
+        Value::Null => output.push_str("null"),
+        Value::Boolean(value) => output.push_str(if *value { "true" } else { "false" }),
+        Value::Int32(value) => {
+            let _ = write!(output, "{value}");
+        }
+        Value::Int64(value) => {
+            let _ = write!(output, "{value}");
+        }
+        Value::Int128(value) => {
+            let _ = write!(output, "{value}");
+        }
+        Value::Float32(value) => push_json_float(output, f64::from(*value)),
+        Value::Float64(value) => push_json_float(output, *value),
+        Value::Decimal(value) => {
+            let _ = write!(output, "{value}");
+        }
+        Value::Varchar(value) => push_json_string(output, value),
+        Value::Binary(bytes) => {
+            output.push('[');
+            for (index, byte) in bytes.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                let _ = write!(output, "{byte}");
+            }
+            output.push(']');
+        }
+        Value::Timestamp(value) => {
+            push_json_string(output, &crate::time::format_timestamp(*value));
+        }
+        Value::Timestamptz(value) => {
+            push_json_string(output, &crate::time::format_timestamptz(*value));
+        }
+        Value::Date(value) => push_json_string(output, &crate::time::format_date(*value)),
+        Value::Time(value) => push_json_string(output, &crate::time::format_time(*value)),
+        Value::Interval(value) => push_json_string(output, &value.to_string()),
+        Value::List { values, .. } => {
+            output.push('[');
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                push_json_value(output, value);
+            }
+            output.push(']');
+        }
+    }
+}
+
+/// 浮動小数点を JSON の値として書き込む。
+fn push_json_float(output: &mut String, value: f64) {
+    if value.is_nan() {
+        output.push_str("\"NaN\"");
+    } else if value.is_infinite() {
+        if value.is_sign_negative() {
+            output.push_str("\"-Infinity\"");
+        } else {
+            output.push_str("\"Infinity\"");
+        }
+    } else {
+        let _ = write!(output, "{value}");
+    }
+}
+
+/// JSON の文字列を書き込む。
+fn push_json_string(output: &mut String, text: &str) {
+    output.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => {
+                let _ = write!(output, "\\u{:04x}", ch as u32);
+            }
+            ch => output.push(ch),
+        }
+    }
+    output.push('"');
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::String;
+    use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::Value;
+    use super::{Value, list_to_json};
     use crate::decimal::Decimal;
-    use crate::types::Type;
+    use crate::types::{ListElement, Type};
 
     #[test]
     fn data_type_matches_the_value_variant() {
@@ -136,6 +251,15 @@ mod tests {
             "バイト列の型は BINARY"
         );
         assert_eq!(
+            Value::List {
+                element_type: ListElement::Int32,
+                values: vec![Value::Int32(1), Value::Int32(2)],
+            }
+            .data_type(),
+            Type::List(ListElement::Int32),
+            "リストの型は要素型を持つ"
+        );
+        assert_eq!(
             Value::Timestamp(1).data_type(),
             Type::Timestamp,
             "Timestamp の型は TIMESTAMP"
@@ -151,6 +275,38 @@ mod tests {
             Value::Interval(crate::interval::Interval::new(1, 2, 3)).data_type(),
             Type::Interval,
             "Interval の型は INTERVAL"
+        );
+    }
+
+    #[test]
+    fn list_json_text_escapes_strings_and_keeps_nulls() {
+        // リストを JSON の配列にし、文字列のエスケープと NULL を扱う
+        let numbers = Value::List {
+            element_type: ListElement::Int32,
+            values: vec![Value::Int32(1), Value::Null, Value::Int32(3)],
+        };
+        assert_eq!(
+            list_to_json(&numbers),
+            Some(String::from("[1,null,3]")),
+            "数値と NULL の配列"
+        );
+        let strings = Value::List {
+            element_type: ListElement::Varchar,
+            values: vec![
+                Value::Varchar(String::from("a\"b")),
+                Value::Varchar(String::from("c\\d")),
+                Value::Varchar(String::from("line\nbreak")),
+            ],
+        };
+        assert_eq!(
+            list_to_json(&strings),
+            Some(String::from("[\"a\\\"b\",\"c\\\\d\",\"line\\nbreak\"]")),
+            "文字列をエスケープする"
+        );
+        assert_eq!(
+            list_to_json(&Value::Int32(1)),
+            None,
+            "リストでない値は None"
         );
     }
 

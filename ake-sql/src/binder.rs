@@ -25,12 +25,12 @@ use crate::literal::Literal;
 use crate::operator::BinaryOp;
 use crate::plan::{
     AggregateCall, BoundExpr, JoinType, LogicalPlan, OutputColumn, QueryPlan, SetOperator, SortKey,
-    WindowCall, WindowOrder, plan_contains_outer_column,
+    WindowCall, WindowOrder, asof_join_condition, plan_contains_outer_column,
 };
 use crate::schema::{ColumnDef, TableSchema};
 use crate::span::Span;
 use crate::time::{DatePartSpec, strptime_format_is_timestamptz};
-use crate::types::Type;
+use crate::types::{ListElement, Type};
 use crate::value::Value;
 
 /// 束縛のエラーの種類。
@@ -1001,6 +1001,39 @@ impl<'a> Binder<'a> {
     fn bind_from(&mut self, select: &'a SelectStatement) -> Result<LogicalPlan, BindError> {
         let (mut plan, mut scope) = self.bind_table_factor(&select.from)?;
         for join in &select.joins {
+            if matches!(&join.table, TableFactor::Unnest { .. }) {
+                if join.kind != JoinKind::Cross
+                    || join.condition.is_some()
+                    || join.asof
+                    || join.natural
+                    || !join.using.is_empty()
+                {
+                    return Err(BindError::new(
+                        BindErrorKind::Unsupported,
+                        join.span,
+                        "UNNEST JOIN supports only a comma or CROSS JOIN without ON",
+                    ));
+                }
+                let (new_plan, new_scope) = self.bind_unnest(&join.table, plan, &scope)?;
+                plan = new_plan;
+                scope = new_scope;
+                continue;
+            }
+            let join_type = if join.asof {
+                match join.kind {
+                    JoinKind::Inner => JoinType::AsofInner,
+                    JoinKind::Left => JoinType::AsofLeft,
+                    _ => {
+                        return Err(BindError::new(
+                            BindErrorKind::Unsupported,
+                            join.span,
+                            "ASOF JOIN supports only INNER and LEFT",
+                        ));
+                    }
+                }
+            } else {
+                join_type_of(join.kind)
+            };
             let (right_plan, right_scope) = self.bind_table_factor(&join.table)?;
             let mut combined = scope.clone();
             combined.extend(right_scope);
@@ -1032,10 +1065,26 @@ impl<'a> Binder<'a> {
                     "JOIN condition is missing",
                 ));
             };
+            if join.asof {
+                let Some(condition) = &condition else {
+                    return Err(BindError::new(
+                        BindErrorKind::Unsupported,
+                        join.span,
+                        "JOIN condition is missing",
+                    ));
+                };
+                if let Err(error) = asof_join_condition(condition, scope.columns.len()) {
+                    return Err(BindError::new(
+                        BindErrorKind::Unsupported,
+                        join.span,
+                        error.message(),
+                    ));
+                }
+            }
             plan = LogicalPlan::Join {
                 left: Box::new(plan),
                 right: Box::new(right_plan),
-                join_type: join_type_of(join.kind),
+                join_type,
                 condition,
             };
             scope = combined;
@@ -1107,7 +1156,91 @@ impl<'a> Binder<'a> {
                 value_column,
                 span,
             } => self.bind_unpivot(source, on, name_column, value_column, *span),
+            TableFactor::Unnest { span, .. } => Err(BindError::new(
+                BindErrorKind::Unsupported,
+                *span,
+                "UNNEST requires a preceding table",
+            )),
         }
+    }
+
+    /// UNNEST のテーブル因子を、左側の入力に接続して束縛する。
+    fn bind_unnest(
+        &mut self,
+        factor: &'a TableFactor,
+        input_plan: LogicalPlan,
+        input_scope: &Scope,
+    ) -> Result<(LogicalPlan, Scope), BindError> {
+        let TableFactor::Unnest {
+            expression,
+            alias,
+            columns,
+            with_ordinality,
+            span,
+        } = factor
+        else {
+            return Err(BindError::new(
+                BindErrorKind::Unsupported,
+                factor.span(),
+                "UNNEST table factor is invalid",
+            ));
+        };
+        let saved = core::mem::replace(&mut self.scope, input_scope.clone());
+        let bound = self.bind_expr(expression, FILTER_CONTEXT);
+        self.scope = saved;
+        let bound = bound?;
+        let data_type = bound.data_type();
+        let Type::List(element_type) = data_type else {
+            return Err(BindError::new(
+                BindErrorKind::Type,
+                expression.span(),
+                format!("UNNEST requires a list: actual={data_type}"),
+            ));
+        };
+        let output_count = 1 + usize::from(*with_ordinality);
+        if columns.len() > output_count {
+            return Err(BindError::new(
+                BindErrorKind::Unsupported,
+                *span,
+                "too many UNNEST column aliases",
+            ));
+        }
+        let qualifier = alias
+            .as_ref()
+            .map(|alias| alias.value.clone())
+            .unwrap_or_default();
+        let element_name = columns
+            .first()
+            .map(|column| column.value.clone())
+            .unwrap_or_else(|| String::from("unnest"));
+        let mut scope = input_scope.clone();
+        scope.columns.push(ScopeColumn {
+            qualifier: qualifier.clone(),
+            name: element_name,
+            data_type: element_type.to_type(),
+            nullable: true,
+        });
+        if *with_ordinality {
+            let ordinality_name = columns
+                .get(1)
+                .map(|column| column.value.clone())
+                .unwrap_or_else(|| String::from("ordinality"));
+            scope.columns.push(ScopeColumn {
+                qualifier,
+                name: ordinality_name,
+                data_type: Type::Int64,
+                nullable: false,
+            });
+        }
+        Ok((
+            LogicalPlan::Unnest {
+                input: Box::new(input_plan),
+                expression: bound,
+                element_type,
+                ordinality: *with_ordinality,
+            },
+            scope,
+        ))
     }
 
     /// UNPIVOT の対象を束縛する。
@@ -1355,15 +1488,6 @@ impl<'a> Binder<'a> {
                 select.span,
                 "select list is empty",
             ));
-        }
-        for item in &items {
-            if item.expr.data_type().is_decimal() {
-                return Err(BindError::new(
-                    BindErrorKind::Unsupported,
-                    item.span,
-                    "DECIMAL is not supported as a result type",
-                ));
-            }
         }
         Ok(items)
     }
@@ -1761,6 +1885,32 @@ impl<'a> Binder<'a> {
                 }
             }
             Expr::Literal { literal, span } => self.bind_literal(literal, *span),
+            Expr::List { elements, span } => {
+                let mut bound = Vec::with_capacity(elements.len());
+                for element in elements {
+                    bound.push(self.bind_expr(element, context)?);
+                }
+                if bound.is_empty() {
+                    return Ok(BoundExpr::List {
+                        elements: bound,
+                        element_type: ListElement::Null,
+                        data_type: Type::List(ListElement::Null),
+                    });
+                }
+                let (bound, common) = self.cast_operands_to_common(bound, *span)?;
+                let Some(element_type) = ListElement::from_type(common) else {
+                    return Err(BindError::new(
+                        BindErrorKind::Unsupported,
+                        *span,
+                        "nested lists are not supported",
+                    ));
+                };
+                Ok(BoundExpr::List {
+                    elements: bound,
+                    element_type,
+                    data_type: Type::List(element_type),
+                })
+            }
             Expr::CurrentTime { kind, span } => self.current_time_literal(*kind, *span),
             Expr::Unary { op, expr, span } => {
                 let inner = self.bind_expr(expr, context)?;
@@ -1880,7 +2030,7 @@ impl<'a> Binder<'a> {
                         "aggregate is not allowed here",
                     ));
                 }
-                let (arguments, argument_types) = match argument {
+                let (mut arguments, argument_types) = match argument {
                     AggregateArgument::Star => {
                         if *function != AggregateFunction::Count {
                             return Err(BindError::new(
@@ -1903,6 +2053,7 @@ impl<'a> Binder<'a> {
                 let data_type = function
                     .return_type(&argument_types)
                     .map_err(|error| BindError::from_type(error, *span))?;
+                normalize_quantile_arguments(*function, &mut arguments, *span)?;
                 if *distinct && arguments.is_empty() {
                     return Err(BindError::new(
                         BindErrorKind::Aggregate,
@@ -2310,6 +2461,19 @@ impl<'a> Binder<'a> {
                 let data_type = aggregate
                     .return_type(&argument_types)
                     .map_err(|error| BindError::from_type(error, span))?;
+                if matches!(
+                    aggregate,
+                    AggregateFunction::Median
+                        | AggregateFunction::QuantileCont
+                        | AggregateFunction::QuantileDisc
+                ) {
+                    return Err(BindError::new(
+                        BindErrorKind::Unsupported,
+                        span,
+                        "quantile aggregates are not supported as window functions",
+                    ));
+                }
+                normalize_quantile_arguments(aggregate, &mut bound_arguments, span)?;
                 (bound_arguments, data_type, None)
             }
             WindowFunction::Lag | WindowFunction::Lead => {
@@ -2623,6 +2787,18 @@ impl<'a> Binder<'a> {
                 ),
             )),
             BoundExpr::Literal { .. } => Ok(expr.clone()),
+            BoundExpr::List {
+                elements,
+                element_type,
+                data_type,
+            } => Ok(BoundExpr::List {
+                elements: elements
+                    .iter()
+                    .map(|element| self.rewrite_grouped(element, group_by, span))
+                    .collect::<Result<Vec<_>, _>>()?,
+                element_type: *element_type,
+                data_type: *data_type,
+            }),
             BoundExpr::Cast { expr, to, try_cast } => Ok(BoundExpr::Cast {
                 expr: Box::new(self.rewrite_grouped(expr, group_by, span)?),
                 to: *to,
@@ -2776,6 +2952,18 @@ impl<'a> Binder<'a> {
             BoundExpr::Column { .. }
             | BoundExpr::OuterColumn { .. }
             | BoundExpr::Literal { .. } => Ok(expr.clone()),
+            BoundExpr::List {
+                elements,
+                element_type,
+                data_type,
+            } => Ok(BoundExpr::List {
+                elements: elements
+                    .iter()
+                    .map(|element| self.rewrite_windows(element, base, span))
+                    .collect::<Result<Vec<_>, _>>()?,
+                element_type: *element_type,
+                data_type: *data_type,
+            }),
             BoundExpr::Cast { expr, to, try_cast } => Ok(BoundExpr::Cast {
                 expr: Box::new(self.rewrite_windows(expr, base, span)?),
                 to: *to,
@@ -2960,6 +3148,9 @@ fn expr_references_column(
     match expr {
         BoundExpr::Column { .. } | BoundExpr::OuterColumn { .. } => true,
         BoundExpr::Literal { .. } | BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => false,
+        BoundExpr::List { elements, .. } => elements
+            .iter()
+            .any(|element| expr_references_column(element, windows, include_aggregates)),
         BoundExpr::Window { index, .. } => windows.get(*index).is_some_and(|call| {
             call.arguments
                 .iter()
@@ -3073,6 +3264,7 @@ fn contains_aggregate(expr: &BoundExpr) -> bool {
         BoundExpr::Column { .. } | BoundExpr::OuterColumn { .. } | BoundExpr::Literal { .. } => {
             false
         }
+        BoundExpr::List { elements, .. } => elements.iter().any(contains_aggregate),
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => contains_aggregate(expr),
@@ -3149,6 +3341,7 @@ fn contains_window(expr: &BoundExpr) -> bool {
         BoundExpr::Column { .. } | BoundExpr::OuterColumn { .. } | BoundExpr::Literal { .. } => {
             false
         }
+        BoundExpr::List { elements, .. } => elements.iter().any(contains_window),
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => contains_window(expr),
@@ -3198,6 +3391,9 @@ fn expr_has_post_aggregation_correlation(expr: &BoundExpr) -> bool {
         | BoundExpr::OuterColumn { .. }
         | BoundExpr::Literal { .. }
         | BoundExpr::Window { .. } => false,
+        BoundExpr::List { elements, .. } => {
+            elements.iter().any(expr_has_post_aggregation_correlation)
+        }
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => expr_has_post_aggregation_correlation(expr),
@@ -3298,6 +3494,72 @@ fn bound_string_constant(expr: &BoundExpr) -> Option<Option<&str>> {
 }
 
 /// スカラー関数の引数に、束縛時に確かめられる条件があれば検査する。
+/// 分位点の位置を検査し、`Float64` のリテラルへ正規化する。
+///
+/// 位置は数値のリテラルで、-1 から 1 の範囲でなければならない。負の位置は
+/// DuckDB と同じく残したまま渡し、実行時に読み替える。
+fn normalize_quantile_arguments(
+    function: AggregateFunction,
+    arguments: &mut [BoundExpr],
+    span: Span,
+) -> Result<(), BindError> {
+    if !matches!(
+        function,
+        AggregateFunction::QuantileCont | AggregateFunction::QuantileDisc
+    ) {
+        return Ok(());
+    }
+    let Some(position_expr) = arguments.get_mut(1) else {
+        return Ok(());
+    };
+    let Some(position) = quantile_position_literal(position_expr) else {
+        return Err(BindError::new(
+            BindErrorKind::Type,
+            span,
+            "quantile position must be a numeric literal",
+        ));
+    };
+    if !(-1.0..=1.0).contains(&position) {
+        return Err(BindError::new(
+            BindErrorKind::Type,
+            span,
+            "quantile position must be between -1 and 1",
+        ));
+    }
+    *position_expr = BoundExpr::Literal {
+        value: Value::Float64(position),
+    };
+    Ok(())
+}
+
+/// 分位点の位置として使える数値リテラルを返す。
+///
+/// 符号の反転と単項プラスだけを認める。列や一般の式は受け付けない。
+fn quantile_position_literal(expr: &BoundExpr) -> Option<f64> {
+    match expr {
+        BoundExpr::Literal { value } => match value {
+            Value::Int32(value) => Some(f64::from(*value)),
+            Value::Int64(value) => Some(*value as f64),
+            Value::Int128(value) => Some(*value as f64),
+            Value::Float32(value) => Some(f64::from(*value)),
+            Value::Float64(value) => Some(*value),
+            Value::Decimal(value) => Some(value.to_f64()),
+            _ => None,
+        },
+        BoundExpr::Unary {
+            op: crate::operator::UnaryOp::Neg,
+            expr,
+            ..
+        } => quantile_position_literal(expr).map(|value| -value),
+        BoundExpr::Unary {
+            op: crate::operator::UnaryOp::Plus,
+            expr,
+            ..
+        } => quantile_position_literal(expr),
+        _ => None,
+    }
+}
+
 fn validate_scalar_function_arguments(
     function: ScalarFunction,
     arguments: &[BoundExpr],
@@ -3375,6 +3637,7 @@ fn expr_is_constant(expr: &BoundExpr) -> bool {
         | BoundExpr::InSubquery { .. }
         | BoundExpr::Exists { .. }
         | BoundExpr::Window { .. } => false,
+        BoundExpr::List { elements, .. } => elements.iter().all(expr_is_constant),
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => expr_is_constant(expr),
@@ -4245,9 +4508,12 @@ mod tests {
             "DOUBLE と整数リテラル"
         );
         assert_eq!(
-            error_kind("SELECT value + 1.5 FROM events"),
-            BindErrorKind::Type,
-            "DECIMAL を返す加算は拒否する"
+            plan("SELECT value + 1.5 FROM events").output_columns[0].data_type,
+            Type::Decimal {
+                precision: 12,
+                scale: 1,
+            },
+            "INTEGER と DECIMAL の加算は DECIMAL"
         );
     }
 
@@ -4269,16 +4535,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_decimal_results() {
-        // DECIMAL を結果型にしない
+    fn accepts_decimal_results() {
+        // DECIMAL を結果型にする
         assert_eq!(
-            error_kind("SELECT 1.5 FROM events"),
-            BindErrorKind::Unsupported,
+            plan("SELECT 1.5 FROM events").output_columns[0].data_type,
+            Type::Decimal {
+                precision: 2,
+                scale: 1,
+            },
             "DECIMAL リテラルを選択する"
         );
         assert_eq!(
-            error_kind("SELECT 1.5 AS x FROM events"),
-            BindErrorKind::Unsupported,
+            plan("SELECT 1.5 AS x FROM events").output_columns[0].data_type,
+            Type::Decimal {
+                precision: 2,
+                scale: 1,
+            },
             "別名付きの DECIMAL を選択する"
         );
         assert_eq!(
@@ -4409,9 +4681,12 @@ mod tests {
             "集計の型"
         );
         assert_eq!(
-            error_kind("SELECT sum(1.5) FROM events"),
-            BindErrorKind::Type,
-            "DECIMAL の sum は拒否する"
+            plan("SELECT sum(1.5) FROM events").output_columns[0].data_type,
+            Type::Decimal {
+                precision: 38,
+                scale: 1,
+            },
+            "DECIMAL の sum は 38 桁の DECIMAL"
         );
         assert_eq!(
             plan("SELECT avg(1.5) FROM events").output_columns[0].data_type,
@@ -4513,18 +4788,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_decimal_arg_max_and_arg_min() {
-        // arg_max と arg_min は arg と val の DECIMAL を拒否する
+    fn accepts_decimal_arg_max_and_arg_min() {
+        // arg_max と arg_min は arg と val に DECIMAL を使える
         for source in [
             "SELECT arg_max(1.5, value) FROM events",
             "SELECT arg_max(kind, 1.5) FROM events",
             "SELECT arg_min(1.5, value) FROM events",
             "SELECT arg_min(kind, 1.5) FROM events",
         ] {
+            let result = plan(source);
             assert_eq!(
-                error_kind(source),
-                BindErrorKind::Type,
-                "DECIMAL の引数を拒否する: {source}"
+                result.output_columns.len(),
+                1,
+                "DECIMAL の引数を束縛できる: {source}"
             );
         }
     }

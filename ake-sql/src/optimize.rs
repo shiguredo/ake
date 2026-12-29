@@ -418,7 +418,17 @@ impl Optimizer {
                     }
                 }
                 let (left_predicate, right_predicate) = match pending_predicate {
-                    Some(predicate) => split_join_predicate(predicate, left_width),
+                    Some(predicate) => {
+                        let (left_predicate, right_predicate) =
+                            split_join_predicate(predicate, left_width);
+                        // ASOF JOIN は右側の行から最近傍を選ぶため、右側の条件で
+                        // ファイルを枝刈りすると選ばれる行が変わってしまう。
+                        if join_type.is_asof() {
+                            (left_predicate, None)
+                        } else {
+                            (left_predicate, right_predicate)
+                        }
+                    }
                     None => (None, None),
                 };
                 let (new_left, left_remap) =
@@ -554,6 +564,36 @@ impl Optimizer {
                     remap,
                 )
             }
+            LogicalPlan::Unnest {
+                input,
+                expression,
+                element_type,
+                ordinality,
+            } => {
+                let input_width = plan_output_width(input);
+                let mut input_required = vec![false; input_width];
+                copy_required(required, &mut input_required);
+                collect_expr_columns(expression, &mut input_required);
+                let (new_input, input_remap) = self.optimize_node(input, &input_required, None);
+                let new_input_width = plan_output_width(&new_input);
+                let mut combined_remap =
+                    Vec::with_capacity(input_width + 1 + usize::from(*ordinality));
+                combined_remap.extend_from_slice(&input_remap);
+                combined_remap.push(new_input_width);
+                if *ordinality {
+                    combined_remap.push(new_input_width + 1);
+                }
+                let new_expression = self.optimize_expr(expression, &input_remap);
+                (
+                    LogicalPlan::Unnest {
+                        input: Box::new(new_input),
+                        expression: new_expression,
+                        element_type: *element_type,
+                        ordinality: *ordinality,
+                    },
+                    combined_remap,
+                )
+            }
         }
     }
 
@@ -596,6 +636,18 @@ impl Optimizer {
             },
             BoundExpr::Literal { value } => BoundExpr::Literal {
                 value: value.clone(),
+            },
+            BoundExpr::List {
+                elements,
+                element_type,
+                data_type,
+            } => BoundExpr::List {
+                elements: elements
+                    .iter()
+                    .map(|element| self.optimize_expr(element, remap))
+                    .collect(),
+                element_type: *element_type,
+                data_type: *data_type,
             },
             BoundExpr::Cast { expr, to, try_cast } => BoundExpr::Cast {
                 expr: Box::new(self.optimize_expr(expr, remap)),
@@ -818,6 +870,9 @@ fn plan_output_width(plan: &LogicalPlan) -> usize {
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Subquery { input } => plan_output_width(input),
+        LogicalPlan::Unnest {
+            input, ordinality, ..
+        } => plan_output_width(input) + 1 + usize::from(*ordinality),
         LogicalPlan::Aggregate {
             group_by,
             aggregates,
@@ -867,6 +922,11 @@ fn collect_expr_columns(expr: &BoundExpr, required: &mut [bool]) {
             *slot = true;
         }
         BoundExpr::OuterColumn { .. } | BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
+        BoundExpr::List { elements, .. } => {
+            for element in elements {
+                collect_expr_columns(element, required);
+            }
+        }
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => collect_expr_columns(expr, required),
@@ -1013,6 +1073,12 @@ fn collect_subquery_outer_columns(plan: &LogicalPlan, target_level: usize, requi
                 collect_expr_outer_columns(expression, target_level, required);
             }
         }
+        LogicalPlan::Unnest {
+            input, expression, ..
+        } => {
+            collect_subquery_outer_columns(input, target_level, required);
+            collect_expr_outer_columns(expression, target_level, required);
+        }
         LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. } => {
@@ -1032,6 +1098,11 @@ fn collect_expr_outer_columns(expr: &BoundExpr, target_level: usize, required: &
             }
         }
         BoundExpr::Column { .. } | BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
+        BoundExpr::List { elements, .. } => {
+            for element in elements {
+                collect_expr_outer_columns(element, target_level, required);
+            }
+        }
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => {
@@ -1243,6 +1314,11 @@ fn collect_expr_side(
             }
         }
         BoundExpr::OuterColumn { .. } | BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
+        BoundExpr::List { elements, .. } => {
+            for element in elements {
+                collect_expr_side(element, left_width, seen_left, seen_right);
+            }
+        }
         BoundExpr::Cast { expr, .. }
         | BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. } => {
@@ -1359,7 +1435,8 @@ mod tests {
             | LogicalPlan::Project { input, .. }
             | LogicalPlan::Distinct { input, .. }
             | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => scan_columns(input),
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::Unnest { input, .. } => scan_columns(input),
             LogicalPlan::Subquery { input } => scan_columns(input),
             LogicalPlan::Window { input, .. } => scan_columns(input),
             LogicalPlan::Join { .. } => panic!("JOIN を含むプランは枝刈りしない"),

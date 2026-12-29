@@ -1,8 +1,7 @@
 //! 固定小数点の値。
 //!
-//! Ake の SQL では、小数リテラルの型付けと比較に使う。DuckDB と同じく、
-//! i128 の非スケール値と桁数、スケールを持つ。DECIMAL を返す演算は
-//! 扱わない。
+//! DuckDB と同じく、i128 の非スケール値と桁数、スケールを持つ。
+//! 加減算・乗算・剰余は、結果型の桁数とスケールに合わせてここで計算する。
 
 use core::cmp::Ordering;
 use core::fmt;
@@ -30,6 +29,8 @@ pub enum DecimalError {
     ScaleOutOfRange,
     /// 値が桁数に収まらない。
     ValueOutOfRange,
+    /// 0 で割った。
+    DivisionByZero,
 }
 
 impl Decimal {
@@ -145,6 +146,86 @@ impl Decimal {
         self.to_f64() as f32
     }
 
+    /// 加算する。
+    ///
+    /// 結果のスケールは 2 つのスケールの大きい方になる。桁数は呼び出し側が
+    /// 型規則で決めた値を渡す。値が結果の桁数に収まらない場合はエラーにする。
+    pub fn add(self, other: Self, precision: u8) -> Result<Self, DecimalError> {
+        let scale = self.scale.max(other.scale);
+        let left = self.aligned_value(scale)?;
+        let right = other.aligned_value(scale)?;
+        let value = left
+            .checked_add(right)
+            .ok_or(DecimalError::ValueOutOfRange)?;
+        Self::new(value, precision, scale)
+    }
+
+    /// 減算する。
+    ///
+    /// 結果のスケールは 2 つのスケールの大きい方になる。桁数は呼び出し側が
+    /// 型規則で決めた値を渡す。値が結果の桁数に収まらない場合はエラーにする。
+    pub fn sub(self, other: Self, precision: u8) -> Result<Self, DecimalError> {
+        let scale = self.scale.max(other.scale);
+        let left = self.aligned_value(scale)?;
+        let right = other.aligned_value(scale)?;
+        let value = left
+            .checked_sub(right)
+            .ok_or(DecimalError::ValueOutOfRange)?;
+        Self::new(value, precision, scale)
+    }
+
+    /// 乗算する。
+    ///
+    /// 結果のスケールは 2 つのスケールの和になる。桁数は呼び出し側が型規則で
+    /// 決めた値を渡す。スケールの和が 38 を超える場合や、値が結果の桁数に
+    /// 収まらない場合はエラーにする。
+    pub fn mul(self, other: Self, precision: u8) -> Result<Self, DecimalError> {
+        let scale = self
+            .scale
+            .checked_add(other.scale)
+            .ok_or(DecimalError::ScaleOutOfRange)?;
+        let value = self
+            .value
+            .checked_mul(other.value)
+            .ok_or(DecimalError::ValueOutOfRange)?;
+        Self::new(value, precision, scale)
+    }
+
+    /// 剰余を計算する。
+    ///
+    /// 結果のスケールは 2 つのスケールの大きい方になる。桁数は呼び出し側が
+    /// 型規則で決めた値を渡す。除数が 0 の場合は `DivisionByZero` を返す。
+    pub fn rem(self, other: Self, precision: u8) -> Result<Self, DecimalError> {
+        let scale = self.scale.max(other.scale);
+        let left = self.aligned_value(scale)?;
+        let right = other.aligned_value(scale)?;
+        if right == 0 {
+            return Err(DecimalError::DivisionByZero);
+        }
+        let value = left
+            .checked_rem(right)
+            .ok_or(DecimalError::ValueOutOfRange)?;
+        Self::new(value, precision, scale)
+    }
+
+    /// 指定したスケールへそろえた非スケール値を返す。
+    ///
+    /// スケールを狭めることはできない。10 の累乗が i128 に収まらず、かつ値が
+    /// 0 でない場合は、結果が桁あふれになるためエラーにする。
+    fn aligned_value(self, scale: u8) -> Result<i128, DecimalError> {
+        if scale < self.scale {
+            return Err(DecimalError::ScaleOutOfRange);
+        }
+        if self.value == 0 {
+            return Ok(0);
+        }
+        let factor = i128::try_from(power_of_ten(scale - self.scale))
+            .map_err(|_| DecimalError::ValueOutOfRange)?;
+        self.value
+            .checked_mul(factor)
+            .ok_or(DecimalError::ValueOutOfRange)
+    }
+
     /// 数値として比較する。
     ///
     /// スケールが違っても同じ数値なら等しいとみなす。整数部と小数部を分けて
@@ -241,6 +322,7 @@ impl fmt::Display for DecimalError {
             Self::PrecisionOutOfRange => f.write_str("decimal precision is out of range"),
             Self::ScaleOutOfRange => f.write_str("decimal scale is out of range"),
             Self::ValueOutOfRange => f.write_str("decimal value is out of range"),
+            Self::DivisionByZero => f.write_str("decimal division by zero"),
         }
     }
 }
@@ -441,6 +523,69 @@ mod tests {
             test_hash(zero),
             test_hash(zero_long),
             "等しい値は同じハッシュ"
+        );
+    }
+
+    #[test]
+    fn decimal_add_and_sub_align_scales() {
+        // 加算と減算はスケールの大きい方へそろえる
+        let left = Decimal::from_text("1.50").expect("小数として解釈できる");
+        let right = Decimal::from_text("2.5").expect("小数として解釈できる");
+        let sum = left.add(right, 4).expect("加算できる");
+        assert_eq!(sum.to_string(), "4.00", "1.50 + 2.5 は 4.00");
+        assert_eq!(sum.precision(), 4, "結果の桁数は呼び出し側が決める");
+        assert_eq!(sum.scale(), 2, "結果のスケールは大きい方になる");
+        let difference = left.sub(right, 4).expect("減算できる");
+        assert_eq!(difference.to_string(), "-1.00", "1.50 - 2.5 は -1.00");
+    }
+
+    #[test]
+    fn decimal_mul_adds_scales() {
+        // 乗算はスケールを足し合わせる
+        let left = Decimal::from_text("1.5").expect("小数として解釈できる");
+        let right = Decimal::from_text("2.5").expect("小数として解釈できる");
+        let product = left.mul(right, 4).expect("乗算できる");
+        assert_eq!(product.to_string(), "3.75", "1.5 * 2.5 は 3.75");
+        assert_eq!(product.precision(), 4, "結果の桁数は呼び出し側が決める");
+        assert_eq!(product.scale(), 2, "結果のスケールは和になる");
+    }
+
+    #[test]
+    fn decimal_rem_keeps_dividend_sign_and_rejects_zero() {
+        // 剰余は被除数の符号を保ち、0 除算を拒否する
+        let dividend = Decimal::from_text("-7.5").expect("小数として解釈できる");
+        let divisor = Decimal::from_text("2.0").expect("小数として解釈できる");
+        let remainder = dividend.rem(divisor, 2).expect("剰余を計算できる");
+        assert_eq!(remainder.to_string(), "-1.5", "-7.5 % 2.0 は -1.5");
+        let zero = Decimal::from_text("0.0").expect("小数として解釈できる");
+        assert_eq!(
+            dividend.rem(zero, 2).expect_err("0 除算はエラー"),
+            DecimalError::DivisionByZero,
+            "0 での剰余は DivisionByZero"
+        );
+    }
+
+    #[test]
+    fn decimal_arithmetic_reports_overflow_and_scale_errors() {
+        // 桁あふれとスケールの範囲外をエラーにする
+        let long = Decimal::from_text("9999999999999999999999999999999999999.9")
+            .expect("38 桁の小数として解釈できる");
+        assert_eq!(
+            long.add(long, 38).expect_err("加算が桁あふれする"),
+            DecimalError::ValueOutOfRange,
+            "38 桁どうしの加算は桁あふれ"
+        );
+        assert_eq!(
+            long.mul(long, 38).expect_err("乗算が桁あふれする"),
+            DecimalError::ValueOutOfRange,
+            "38 桁どうしの乗算は桁あふれ"
+        );
+        let tiny = Decimal::from_text("0.00000000000000000001")
+            .expect("スケール 20 の小数として解釈できる");
+        assert_eq!(
+            tiny.mul(tiny, 38).expect_err("スケールの和が 38 を超える"),
+            DecimalError::ScaleOutOfRange,
+            "スケールの和が範囲を超える乗算はエラー"
         );
     }
 

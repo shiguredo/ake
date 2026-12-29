@@ -8,6 +8,7 @@ mod single;
 
 use ake_sql::batch::Batch;
 use ake_sql::binder::bind;
+use ake_sql::decimal::Decimal;
 use ake_sql::exec_error::ExecErrorKind;
 use ake_sql::executor::{QueryResult, StreamingQuery, execute, is_streamable_plan};
 use ake_sql::optimize::optimize_plan;
@@ -559,6 +560,143 @@ fn groups_by_multiple_columns_and_null() {
             Value::Int64(1),
         ],
     );
+}
+
+#[test]
+fn evaluates_decimal_arithmetic() {
+    // DECIMAL を含む算術は DuckDB の結果型と値になる
+    let result = run("SELECT value + 1.5 FROM events ORDER BY id");
+    assert_eq!(
+        result.columns[0].data_type,
+        Type::Decimal {
+            precision: 12,
+            scale: 1,
+        },
+        "INTEGER と DECIMAL の加算の型"
+    );
+    let decimal =
+        |text: &str| Value::Decimal(Decimal::from_text(text).expect("小数として解釈できる"));
+    assert_column(
+        &result,
+        0,
+        &[
+            decimal("11.5"),
+            decimal("21.5"),
+            decimal("31.5"),
+            Value::Null,
+        ],
+    );
+
+    let result = run("SELECT value * 1.5 FROM events ORDER BY id");
+    assert_eq!(
+        result.columns[0].data_type,
+        Type::Decimal {
+            precision: 12,
+            scale: 1,
+        },
+        "INTEGER と DECIMAL の乗算の型"
+    );
+    assert_column(
+        &result,
+        0,
+        &[
+            decimal("15.0"),
+            decimal("30.0"),
+            decimal("45.0"),
+            Value::Null,
+        ],
+    );
+
+    let result = run("SELECT 1.25 + 1.250 FROM events LIMIT 1");
+    assert_eq!(
+        result.columns[0].data_type,
+        Type::Decimal {
+            precision: 5,
+            scale: 3,
+        },
+        "スケールの異なる DECIMAL どうしの加算の型"
+    );
+    assert_column(&result, 0, &[decimal("2.500")]);
+
+    let result = run("SELECT -7.5 % 2 FROM events LIMIT 1");
+    assert_eq!(
+        result.columns[0].data_type,
+        Type::Decimal {
+            precision: 11,
+            scale: 1,
+        },
+        "DECIMAL の剰余の型"
+    );
+    assert_column(&result, 0, &[decimal("-1.5")]);
+
+    // / は DECIMAL を含んでも DOUBLE になる
+    let result = run("SELECT value * 8.0 / 1000 FROM events ORDER BY id");
+    assert_eq!(result.columns[0].data_type, Type::Float64, "除算は DOUBLE");
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Float64(0.08),
+            Value::Float64(0.16),
+            Value::Float64(0.24),
+            Value::Null,
+        ],
+    );
+
+    assert_eq!(
+        run_error("SELECT 9999999999999999999999999999999999999.9 * 2 FROM events LIMIT 1"),
+        ExecErrorKind::Overflow,
+        "DECIMAL の乗算の桁あふれ"
+    );
+
+    let result = run("SELECT CAST(1.50 AS VARCHAR) FROM events LIMIT 1");
+    assert_column(&result, 0, &[Value::Varchar(String::from("1.50"))]);
+}
+
+#[test]
+fn aggregates_decimal_values() {
+    // DECIMAL を集計の引数と結果にできる
+    let result = run(
+        "SELECT sum(value * 1.5), min(value * 1.5), max(value * 1.5), arg_max(id, value * 1.5) FROM events",
+    );
+    let decimal =
+        |text: &str| Value::Decimal(Decimal::from_text(text).expect("小数として解釈できる"));
+    assert_eq!(
+        result.columns[0].data_type,
+        Type::Decimal {
+            precision: 38,
+            scale: 1,
+        },
+        "DECIMAL の sum は 38 桁"
+    );
+    assert_eq!(
+        result.columns[1].data_type,
+        Type::Decimal {
+            precision: 12,
+            scale: 1,
+        },
+        "DECIMAL の min は引数の型"
+    );
+    assert_eq!(
+        result.columns[2].data_type,
+        Type::Decimal {
+            precision: 12,
+            scale: 1,
+        },
+        "DECIMAL の max は引数の型"
+    );
+    assert_column(&result, 0, &[decimal("90.0")]);
+    assert_column(&result, 1, &[decimal("15.0")]);
+    assert_column(&result, 2, &[decimal("45.0")]);
+    assert_column(&result, 3, &[Value::Int64(3)]);
+
+    let result = run("SELECT avg(value * 1.5) FROM events");
+    assert_eq!(
+        result.columns[0].data_type,
+        Type::Float64,
+        "DECIMAL の avg は DOUBLE"
+    );
+    assert_column(&result, 0, &[Value::Float64(30.0)]);
 }
 
 #[test]

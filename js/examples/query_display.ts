@@ -140,6 +140,16 @@ function displayCell(column: QueryColumn, row: number): string {
       // INTERVAL は DuckDB の文字列表記で返る
       return required(values[row], column.name, row);
     }
+    case "decimal": {
+      const values = stringArrayOf(column);
+      // DECIMAL はスケールを保った 10 進の文字列で返る
+      return required(values[row], column.name, row);
+    }
+    case "list": {
+      const values = stringArrayOf(column);
+      // LIST は JSON の配列の文字列で返る
+      return required(values[row], column.name, row);
+    }
     case "int128": {
       const values = bigIntArrayOf(column);
       return String(required(values[row], column.name, row));

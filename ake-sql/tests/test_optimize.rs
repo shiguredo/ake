@@ -230,7 +230,8 @@ fn collect_scan_columns(plan: &LogicalPlan, scans: &mut BTreeMap<String, Vec<Vec
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Subquery { input }
-        | LogicalPlan::Window { input, .. } => collect_scan_columns(input, scans),
+        | LogicalPlan::Window { input, .. }
+        | LogicalPlan::Unnest { input, .. } => collect_scan_columns(input, scans),
     }
 }
 
@@ -248,7 +249,8 @@ fn count_windows(plan: &LogicalPlan) -> usize {
         | LogicalPlan::Distinct { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Subquery { input } => count_windows(input),
+        | LogicalPlan::Subquery { input }
+        | LogicalPlan::Unnest { input, .. } => count_windows(input),
         LogicalPlan::Scan { .. } => 0,
     }
 }

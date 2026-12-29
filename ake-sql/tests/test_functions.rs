@@ -554,6 +554,113 @@ fn regexp_extract_returns_captured_groups() {
 }
 
 #[test]
+fn regexp_replace_replaces_and_expands_groups() {
+    // regexp_replace の既定の置換、g オプション、グループ参照
+    let result = run(
+        "SELECT regexp_replace(kind, 'a', 'A'), regexp_replace('hello', '[lo]', '-'), regexp_replace('hello', '[lo]', '-', 'g'), regexp_replace('abc', '(a)(b)', '\\2\\1') FROM events WHERE id = 1",
+    );
+    assert_column(&result, 0, &[Value::Varchar(String::from("Audio"))]);
+    assert_column(&result, 1, &[Value::Varchar(String::from("he-lo"))]);
+    assert_column(&result, 2, &[Value::Varchar(String::from("he---"))]);
+    assert_column(&result, 3, &[Value::Varchar(String::from("bac"))]);
+    assert_eq!(
+        result.columns[0].data_type,
+        Type::Varchar,
+        "regexp_replace の型"
+    );
+}
+
+#[test]
+fn regexp_replace_reports_invalid_replacements_and_options() {
+    // 不正な置換文字列とオプションは実行時エラー
+    assert_eq!(
+        run_error("SELECT regexp_replace(kind, 'a', '\\2') FROM events"),
+        ExecErrorKind::InvalidInput,
+        "存在しないグループへの参照"
+    );
+    assert_eq!(
+        run_error("SELECT regexp_replace(kind, 'a', '\\') FROM events"),
+        ExecErrorKind::InvalidInput,
+        "末尾のバックスラッシュ"
+    );
+    assert_eq!(
+        run_error("SELECT regexp_replace(kind, 'a', 'X', 'k') FROM events"),
+        ExecErrorKind::InvalidInput,
+        "regexp_replace で使えないオプション"
+    );
+    assert_eq!(
+        bind_error("SELECT regexp_replace(kind, 'a', id) FROM events"),
+        BindErrorKind::Type,
+        "整数の置換文字列を拒否する"
+    );
+}
+
+#[test]
+fn regexp_extract_all_returns_a_list() {
+    // 一致したグループを LIST で返し、UNNEST で行へ展開できる
+    let result = run(
+        "SELECT regexp_extract_all('Peter: 33, Paul:14', '(\\w+):\\s*(\\d+)', 2), regexp_extract_all('4', '(x)?(4)', 1), regexp_extract_all('abc', '[0-9]') FROM events WHERE id = 1",
+    );
+    assert_eq!(
+        result.columns[0].data_type,
+        Type::List(ake_sql::types::ListElement::Varchar),
+        "regexp_extract_all の型"
+    );
+    assert_column(
+        &result,
+        0,
+        &[Value::List {
+            element_type: ake_sql::types::ListElement::Varchar,
+            values: vec![
+                Value::Varchar(String::from("33")),
+                Value::Varchar(String::from("14")),
+            ],
+        }],
+    );
+    assert_column(
+        &result,
+        1,
+        &[Value::List {
+            element_type: ake_sql::types::ListElement::Varchar,
+            values: vec![Value::Null],
+        }],
+    );
+    assert_column(
+        &result,
+        2,
+        &[Value::List {
+            element_type: ake_sql::types::ListElement::Varchar,
+            values: Vec::new(),
+        }],
+    );
+
+    let result = run(
+        "SELECT u.value FROM events, UNNEST(regexp_extract_all(kind, '(a)(u)', 2)) AS u(value) ORDER BY u.value",
+    );
+    assert_column(&result, 0, &[Value::Varchar(String::from("u"))]);
+}
+
+#[test]
+fn regexp_extract_all_reports_invalid_group_and_options() {
+    // グループの範囲外と、3 番目に文字列を渡した場合の曖昧さを拒否する
+    assert_eq!(
+        run_error("SELECT regexp_extract_all(kind, 'a', 10) FROM events"),
+        ExecErrorKind::InvalidInput,
+        "存在しないグループ"
+    );
+    assert_eq!(
+        run_error("SELECT regexp_extract_all(kind, 'a', 0, 'g') FROM events"),
+        ExecErrorKind::InvalidInput,
+        "使えないオプション"
+    );
+    assert_eq!(
+        bind_error("SELECT regexp_extract_all(kind, 'a', 'i') FROM events"),
+        BindErrorKind::Type,
+        "3 番目の文字列は group と options のどちらとも解釈しない"
+    );
+}
+
+#[test]
 fn scalar_functions_work_in_where_and_having() {
     // WHERE と HAVING でスカラー関数を使える
     let result = run("SELECT id FROM events WHERE lower(kind) = 'audio' ORDER BY id");

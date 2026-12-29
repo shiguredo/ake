@@ -3,6 +3,7 @@
 use core::fmt;
 
 use crate::cast::TypeError;
+use crate::decimal::Decimal;
 use crate::types::Type;
 
 /// 集計関数。
@@ -22,6 +23,12 @@ pub enum AggregateFunction {
     ArgMax,
     /// 最小の値を持つ行の arg を返す。
     ArgMin,
+    /// 中央値。
+    Median,
+    /// 補間ありの分位点。
+    QuantileCont,
+    /// 補間なしの分位点。
+    QuantileDisc,
 }
 
 impl AggregateFunction {
@@ -51,6 +58,14 @@ impl AggregateFunction {
             || name.eq_ignore_ascii_case("min_by")
         {
             Some(Self::ArgMin)
+        } else if name.eq_ignore_ascii_case("median") {
+            Some(Self::Median)
+        } else if name.eq_ignore_ascii_case("quantile_cont") {
+            Some(Self::QuantileCont)
+        } else if name.eq_ignore_ascii_case("quantile_disc")
+            || name.eq_ignore_ascii_case("quantile")
+        {
+            Some(Self::QuantileDisc)
         } else {
             None
         }
@@ -66,6 +81,9 @@ impl AggregateFunction {
             Self::Avg => "avg",
             Self::ArgMax => "arg_max",
             Self::ArgMin => "arg_min",
+            Self::Median => "median",
+            Self::QuantileCont => "quantile_cont",
+            Self::QuantileDisc => "quantile_disc",
         }
     }
 
@@ -75,17 +93,17 @@ impl AggregateFunction {
     /// 別に判定する。
     pub fn argument_count(self) -> usize {
         match self {
-            Self::ArgMax | Self::ArgMin => 2,
-            Self::Count | Self::Sum | Self::Min | Self::Max | Self::Avg => 1,
+            Self::ArgMax | Self::ArgMin | Self::QuantileCont | Self::QuantileDisc => 2,
+            Self::Count | Self::Sum | Self::Min | Self::Max | Self::Avg | Self::Median => 1,
         }
     }
 
     /// 引数の型から結果型を返す。
     ///
-    /// DECIMAL を返す集計は拒否する。`avg` は DECIMAL でも DOUBLE を
-    /// 返すので許可する。`arg_max` と `arg_min` は `arg` の型を返し、
-    /// `arg` と `val` の DECIMAL を拒否する。`val` は `min` と `max` と
-    /// 同じ順序付け可能な型だけを許可する。`count(*)` は引数なしで表す。
+    /// `sum` は DECIMAL を `DECIMAL(38, スケール)` で返す。`avg` は DECIMAL でも
+    /// DOUBLE を返す。`arg_max` と `arg_min` は `arg` の型を返す。`val` は
+    /// `min` と `max` と同じ順序付け可能な型だけを許可する。`count(*)` は
+    /// 引数なしで表す。
     pub fn return_type(self, arguments: &[Type]) -> Result<Type, TypeError> {
         let expected = self.argument_count();
         let actual = arguments.len();
@@ -110,14 +128,18 @@ impl AggregateFunction {
                         Ok(Type::Int128)
                     }
                     Type::Float32 | Type::Float64 => Ok(Type::Float64),
-                    Type::Decimal { .. }
-                    | Type::Varchar
+                    Type::Decimal { scale, .. } => Ok(Type::Decimal {
+                        precision: Decimal::MAX_PRECISION,
+                        scale,
+                    }),
+                    Type::Varchar
                     | Type::Binary
                     | Type::Timestamp
                     | Type::Timestamptz
                     | Type::Date
                     | Type::Time
-                    | Type::Interval => Err(TypeError::UnsupportedAggregateArgument {
+                    | Type::Interval
+                    | Type::List(_) => Err(TypeError::UnsupportedAggregateArgument {
                         function: self.name(),
                         ty: argument,
                     }),
@@ -140,7 +162,8 @@ impl AggregateFunction {
                     | Type::Timestamp
                     | Type::Timestamptz
                     | Type::Date
-                    | Type::Time => Err(TypeError::UnsupportedAggregateArgument {
+                    | Type::Time
+                    | Type::List(_) => Err(TypeError::UnsupportedAggregateArgument {
                         function: self.name(),
                         ty: argument,
                     }),
@@ -160,12 +183,6 @@ impl AggregateFunction {
             Self::ArgMax | Self::ArgMin => {
                 let arg = arguments[0];
                 let value = arguments[1];
-                if arg.is_decimal() {
-                    return Err(TypeError::UnsupportedAggregateArgument {
-                        function: self.name(),
-                        ty: arg,
-                    });
-                }
                 if !is_orderable(value) {
                     return Err(TypeError::UnsupportedAggregateArgument {
                         function: self.name(),
@@ -173,6 +190,43 @@ impl AggregateFunction {
                     });
                 }
                 Ok(arg)
+            }
+            Self::Median => {
+                let argument = arguments[0];
+                match argument {
+                    Type::Int32 | Type::Int64 | Type::Int128 | Type::Float64 | Type::Null => {
+                        Ok(Type::Float64)
+                    }
+                    Type::Float32 => Ok(Type::Float32),
+                    other => Err(TypeError::UnsupportedAggregateArgument {
+                        function: self.name(),
+                        ty: other,
+                    }),
+                }
+            }
+            Self::QuantileCont | Self::QuantileDisc => {
+                let argument = arguments[0];
+                let position = arguments[1];
+                if !(position.is_numeric() || position == Type::Null) {
+                    return Err(TypeError::UnsupportedAggregateArgument {
+                        function: self.name(),
+                        ty: position,
+                    });
+                }
+                match argument {
+                    Type::Int32 | Type::Int64 | Type::Int128 | Type::Float64 | Type::Null => {
+                        Ok(if self == Self::QuantileDisc {
+                            argument
+                        } else {
+                            Type::Float64
+                        })
+                    }
+                    Type::Float32 => Ok(Type::Float32),
+                    other => Err(TypeError::UnsupportedAggregateArgument {
+                        function: self.name(),
+                        ty: other,
+                    }),
+                }
             }
         }
     }
@@ -188,6 +242,7 @@ fn is_orderable(ty: Type) -> bool {
             | Type::Int128
             | Type::Float32
             | Type::Float64
+            | Type::Decimal { .. }
             | Type::Varchar
             | Type::Binary
             | Type::Timestamp
@@ -235,6 +290,26 @@ mod tests {
         );
         assert_eq!(
             AggregateFunction::from_name("median"),
+            Some(AggregateFunction::Median),
+            "median を解決する"
+        );
+        assert_eq!(
+            AggregateFunction::from_name("quantile_cont"),
+            Some(AggregateFunction::QuantileCont),
+            "quantile_cont を解決する"
+        );
+        assert_eq!(
+            AggregateFunction::from_name("quantile_disc"),
+            Some(AggregateFunction::QuantileDisc),
+            "quantile_disc を解決する"
+        );
+        assert_eq!(
+            AggregateFunction::from_name("quantile"),
+            Some(AggregateFunction::QuantileDisc),
+            "quantile は quantile_disc の別名として解決する"
+        );
+        assert_eq!(
+            AggregateFunction::from_name("unknown_aggregate"),
             None,
             "未対応の集計関数は None"
         );
@@ -295,8 +370,8 @@ mod tests {
     }
 
     #[test]
-    fn sum_returns_double_for_float_and_rejects_decimal() {
-        // 浮動小数点の sum は DOUBLE、DECIMAL の sum は拒否する
+    fn sum_returns_double_for_float_and_decimal_for_decimal() {
+        // 浮動小数点の sum は DOUBLE、DECIMAL の sum は DECIMAL(38, スケール)
         for ty in [Type::Float32, Type::Float64] {
             assert_eq!(
                 AggregateFunction::Sum.return_type(&[ty]),
@@ -306,11 +381,8 @@ mod tests {
         }
         assert_eq!(
             AggregateFunction::Sum.return_type(&[decimal(2, 1)]),
-            Err(TypeError::UnsupportedAggregateArgument {
-                function: "sum",
-                ty: decimal(2, 1),
-            }),
-            "DECIMAL の sum は拒否する"
+            Ok(decimal(38, 1)),
+            "DECIMAL の sum は 38 桁の DECIMAL を返す"
         );
         assert_eq!(
             AggregateFunction::Sum.return_type(&[Type::Varchar]),
@@ -371,8 +443,8 @@ mod tests {
     }
 
     #[test]
-    fn min_and_max_keep_the_argument_type_and_reject_decimal() {
-        // min と max は引数と同じ型を返し、DECIMAL は拒否する
+    fn min_and_max_keep_the_argument_type() {
+        // min と max は引数と同じ型を返す
         for ty in [
             Type::Boolean,
             Type::Int32,
@@ -386,6 +458,7 @@ mod tests {
             Type::Timestamptz,
             Type::Date,
             Type::Time,
+            decimal(2, 1),
             Type::Null,
         ] {
             assert_eq!(
@@ -399,14 +472,6 @@ mod tests {
                 "max は引数と同じ型を返す: {ty}"
             );
         }
-        assert_eq!(
-            AggregateFunction::Min.return_type(&[decimal(2, 1)]),
-            Err(TypeError::UnsupportedAggregateArgument {
-                function: "min",
-                ty: decimal(2, 1),
-            }),
-            "DECIMAL の min は拒否する"
-        );
     }
 
     #[test]
@@ -472,25 +537,19 @@ mod tests {
     }
 
     #[test]
-    fn arg_max_and_arg_min_reject_decimal() {
-        // arg と val の DECIMAL は拒否する
+    fn arg_max_and_arg_min_accept_decimal() {
+        // arg と val に DECIMAL も使える
         for function in [AggregateFunction::ArgMax, AggregateFunction::ArgMin] {
             assert_eq!(
                 function.return_type(&[decimal(2, 1), Type::Int32]),
-                Err(TypeError::UnsupportedAggregateArgument {
-                    function: function.name(),
-                    ty: decimal(2, 1),
-                }),
-                "DECIMAL の arg を拒否する: {}",
+                Ok(decimal(2, 1)),
+                "DECIMAL の arg を返す: {}",
                 function.name()
             );
             assert_eq!(
                 function.return_type(&[Type::Varchar, decimal(2, 1)]),
-                Err(TypeError::UnsupportedAggregateArgument {
-                    function: function.name(),
-                    ty: decimal(2, 1),
-                }),
-                "DECIMAL の val を拒否する: {}",
+                Ok(Type::Varchar),
+                "DECIMAL の val を並び順に使える: {}",
                 function.name()
             );
         }
