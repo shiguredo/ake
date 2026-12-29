@@ -6008,8 +6008,8 @@ async function partitionHistoryMismatchScenario(): Promise<Record<string, unknow
 async function copyUnverifiedPartitionHistoryScenario(): Promise<Record<string, unknown>> {
   const sourceDirectory = newDirectory("copy-marker-src");
   const destinationDirectory = newDirectory("copy-marker-dst");
-  const sourceCatalogName = catalogNameOf(sourceDirectory);
-  const destinationCatalogName = catalogNameOf(destinationDirectory);
+  const sourceCatalogName = `ake-${sourceDirectory}`;
+  const destinationCatalogName = `ake-${destinationDirectory}`;
   const key = crypto.getRandomValues(new Uint8Array(32));
   let source: IcebergStore | undefined;
   try {
