@@ -5,6 +5,8 @@
 
 `Store.query()` は、Ake のテーブルを対象に DuckDB-Wasm 互換 SQL のほんの一部を実行する。Ake の SQL は、イベントログの確認や集計に必要な機能に絞っている。すべての SQL を実行できるわけではない。未対応の SQL はエラーになる。
 
+DuckDB-Wasm との互換性は、DuckDB-Wasm では `FROM` を `iceberg_scan('<テーブルの場所>')` に置き換えて実行することを前提にする。そのため、`FROM` のない `SELECT` や `VALUES`、`TABLE` のようにテーブルを読まない構文は対象に含めない。
+
 ## 使い方
 
 ```typescript
