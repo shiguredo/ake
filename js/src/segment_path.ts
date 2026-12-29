@@ -44,6 +44,12 @@ const MAX_U32 = 4_294_967_295n;
 /** パーティションのフィールドの最大の数。Rust 側の `MAX_PARTITION_FIELDS` と同じ値である */
 const MAX_PARTITION_FIELDS = 32;
 
+/** パス構文の解析結果を保持する上限。記録や spec との照合はここでは共有しない */
+const PARSED_PATH_CACHE_LIMIT = 8192;
+
+/** パス文字列から、構文だけを解析した結果への対応。挿入順を古い順として追い出す */
+const parsedPathCache = new Map<string, SegmentPartition>();
+
 /** パーティションのディレクトリ名に付く、spec ID の接頭辞の表現 */
 const SPEC_ID_PREFIX_PATTERN = /^v(?<specId>0|[1-9][0-9]{0,9})_(?<name>.+)$/u;
 
@@ -138,6 +144,26 @@ export type SegmentPartition = SingleSegmentPartition | CompositeSegmentPartitio
 
 /** 確定済みセグメントとして正しい相対パスであれば、そのパーティションを返す */
 export function parseSealedSegmentPath(path: string): SegmentPartition | undefined {
+  const cached = parsedPathCache.get(path);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const parsed = parseSealedSegmentPathUncached(path);
+  if (parsed === undefined) {
+    return;
+  }
+  if (parsedPathCache.size >= PARSED_PATH_CACHE_LIMIT) {
+    const oldest = parsedPathCache.keys().next().value;
+    if (oldest !== undefined) {
+      parsedPathCache.delete(oldest);
+    }
+  }
+  parsedPathCache.set(path, parsed);
+  return parsed;
+}
+
+/** パス構文を解析する。結果は呼び出し側でキャッシュする */
+function parseSealedSegmentPathUncached(path: string): SegmentPartition | undefined {
   const match = SEALED_SEGMENT_PATTERN.exec(path);
   const groups = match?.groups;
   // 正規表現の $ が末尾の改行の前に一致した場合も拒否する。
