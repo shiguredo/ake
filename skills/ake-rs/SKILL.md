@@ -415,12 +415,15 @@ let mut engine = Engine::new(config)?;
 | `Binary` | BYTE_ARRAY | `Column::binary(Vec<Vec<u8>>)` |
 | `String` | BYTE_ARRAY (STRING) | `Column::string(Vec<String>)` |
 | `Timestamp` | INT64 (TIMESTAMP、UTC、マイクロ秒) | `Column::timestamp(Vec<i64>)` |
+| `Date` | INT32 (DATE) | `Column::date(Vec<i32>)` |
+| `Time` | INT64 (TIME、マイクロ秒) | `Column::time(Vec<i64>)` |
 | `Variant` | VARIANT (`metadata` と `value` を持つグループ) | `Column::variant(Vec<VariantValue>)` |
 
 - 行は、カラム単位の値の並びである `ColumnBatch::new(columns)` として追加する。カラムの並びと型は、スキーマと一致していなければならない
 - 行のないバッチは、セグメントを開かない。スキーマの検証だけを行う
 - NULL の行は、`column.with_validity(Vec<bool>)` で指定する。`false` の行が NULL になる。NULL の行の値は保存されない
 - `Timestamp` は、UTC の 1970-01-01T00:00:00 からのマイクロ秒である。DuckDB では `TIMESTAMP WITH TIME ZONE` として読める
+- `Date` は 1970-01-01 からの日数、`Time` は真夜中からのマイクロ秒である。DuckDB では `DATE` と `TIME` として読める。SQL の `TIME` は `24:00:00` まで表せる
 - スキーマは保存しない。エンジンを起動するたびに、テーブルを作るときに渡したものを使う
 
 ## JSON の取り込み
@@ -647,12 +650,13 @@ tables/<テーブル名>/p/<epoch_ms>/000002-000005.parquet  連番 2 から 5 �
   - フラットなスキーマ。VARIANT のカラムだけは、`metadata` と `value` を持つグループとして書く。Shredding を指定すると `typed_value` も書く
   - カラムごとの NULL の許容 (OPTIONAL / REQUIRED)
   - PLAIN エンコーディング
+  - STRING、TIMESTAMP、DATE、TIME、VARIANT の論理型
   - VARIANT の `metadata` の辞書エンコーディング。同じキーを持つ行が続くと、キーの一覧は 1 回だけ書かれる
   - Zstandard によるページの圧縮 (圧縮レベルは 1 種類)、または圧縮なし
   - ローグループ単位のカラム統計情報 (NULL の個数と Min / Max)。Min / Max は、値のある行がない、浮動小数点数の値がすべて NaN、可変長の値が 64 バイトを超える場合に記録しない。VARIANT の `metadata` と `value` には記録しないが、Shredding した `typed_value` には記録できる
 - 対応していないもの
   - VARIANT 以外のネストした型
-  - STRING、TIMESTAMP、VARIANT 以外の論理型 (DATE や DECIMAL など)
+  - 上記以外の論理型 (DECIMAL など)
   - マイクロ秒以外の単位の TIMESTAMP と、UTC に正規化しない TIMESTAMP
   - VARIANT の Shredding を `Column::variant()` から自動で行うこと (必要な場合は `encode_shredded` でバイト列を作る)
   - VARIANT の `metadata` 以外のカラムの辞書エンコーディング
