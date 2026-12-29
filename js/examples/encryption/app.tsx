@@ -6,6 +6,7 @@ import { Store } from "@shiguredo/ake";
 import { render } from "preact";
 import type { JSX } from "preact";
 
+import { highlightSqlBlock } from "../sql_highlight.ts";
 import {
   DIRECTORY,
   aggregateWithoutKey,
@@ -507,9 +508,10 @@ function Summary({ data }: { readonly data: Results }): JSX.Element {
         合計 {total} 行。種類ごとの行数は、3 通りの読み取り方法で一致しています。
       </p>
       <h3 class="text-sm font-semibold">Iceberg 拡張で実行した SQL</h3>
-      <pre class="mt-2 rounded bg-slate-900 p-3 text-sm whitespace-pre-wrap wrap-anywhere text-slate-50">
-        <code>{data.sql}</code>
-      </pre>
+      <div
+        class="mt-2 overflow-hidden rounded text-sm [&_pre]:m-0 [&_pre]:p-3 [&_pre]:font-mono [&_pre]:whitespace-pre-wrap [&_pre]:[overflow-wrap:anywhere]"
+        dangerouslySetInnerHTML={{ __html: highlightSqlBlock(data.sql, "dark") }}
+      />
       <p class="mt-2 text-sm text-slate-600">
         SQL の中の <code>demo</code> は、DuckDB に登録した鍵の名前です
         (鍵そのものではありません)。DuckDB-Wasm は Iceberg のメタデータから Parquet

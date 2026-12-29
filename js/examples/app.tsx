@@ -2,8 +2,10 @@
 
 import type { SegmentInfo } from "@shiguredo/ake";
 import type { ComponentChildren, JSX } from "preact";
+import { useEffect, useRef } from "preact/hooks";
 
 import { PRESETS, sampleInfo } from "./sample.ts";
+import { highlightSqlInline } from "./sql_highlight.ts";
 import {
   HOUR_MS,
   RETENTION_HOURS,
@@ -333,6 +335,55 @@ function OpfsTree(): JSX.Element {
   );
 }
 
+/** SQL の入力欄。入力中の SQL を Shiki でハイライトし、入力欄の下に重ねて表示する */
+function SqlEditor(): JSX.Element {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const highlightRef = useRef<HTMLDivElement>(null);
+
+  /** 入力欄のスクロール位置を、ハイライト表示にそろえる */
+  const syncScroll = (): void => {
+    const textarea = textareaRef.current;
+    const highlight = highlightRef.current;
+    if (textarea === null || highlight === null) {
+      return;
+    }
+    highlight.scrollTop = textarea.scrollTop;
+    highlight.scrollLeft = textarea.scrollLeft;
+  };
+
+  // 入力やプリセットの選択で内容が変わったときも、スクロール位置をそろえ直す
+  useEffect(syncScroll, [queryText.value]);
+
+  return (
+    <div class="relative mb-2 h-64 w-full overflow-hidden rounded border border-slate-300 focus-within:ring-2 focus-within:ring-ake-500/40">
+      {/* 入力欄の文字は透明にして、下に重ねたハイライト表示を見せる */}
+      <div
+        ref={highlightRef}
+        aria-hidden="true"
+        class="pointer-events-none absolute inset-0 overflow-x-hidden overflow-y-scroll p-2 font-mono text-xs whitespace-pre-wrap break-words [scrollbar-color:transparent_transparent] [scrollbar-gutter:stable]"
+      >
+        <code
+          data-sql-highlight
+          class="font-mono"
+          dangerouslySetInnerHTML={{ __html: highlightSqlInline(queryText.value, "light") }}
+        />
+        {/* 末尾の改行でできる空の行にも高さを持たせるため、不可視のゼロ幅空白を置く */}
+        <span class="invisible">\u200B</span>
+      </div>
+      <textarea
+        ref={textareaRef}
+        class="absolute inset-0 h-full w-full resize-none overflow-x-hidden overflow-y-auto border-0 bg-transparent p-2 font-mono text-xs whitespace-pre-wrap break-words text-transparent caret-slate-900 outline-none selection:bg-slate-300/40 [scrollbar-gutter:stable]"
+        spellcheck={false}
+        value={queryText.value}
+        onInput={(event) => {
+          queryText.value = event.currentTarget.value;
+        }}
+        onScroll={syncScroll}
+      />
+    </div>
+  );
+}
+
 /** SQL の入力と、その結果の表 */
 function Query(): JSX.Element {
   const result = queryResult.value;
@@ -355,14 +406,7 @@ function Query(): JSX.Element {
           </button>
         ))}
       </div>
-      <textarea
-        class="mb-2 h-64 w-full rounded border border-slate-300 p-2 font-mono text-xs"
-        spellcheck={false}
-        value={queryText.value}
-        onInput={(event) => {
-          queryText.value = event.currentTarget.value;
-        }}
-      />
+      <SqlEditor />
       <div class="flex items-center gap-3">
         <Button
           label="今すぐ実行する"
