@@ -102,6 +102,11 @@ async function checkTotals(page: Page): Promise<number> {
   const sql = (await page.locator("pre code").first().textContent()) ?? "";
   assert.match(sql, /iceberg_scan\(/u);
   assert.match(sql, /encryption_config = \{footer_key: 'demo'\}/u);
+  // 実行した SQL は Shiki でハイライトされている
+  assert.ok(
+    (await page.locator("pre.shiki code span[style]").count()) > 0,
+    "Iceberg 拡張で実行した SQL がハイライトされていない",
+  );
   const results = page.getByRole("table", { name: "統計情報の集計" });
   const cells = await results.getByRole("cell").allTextContents();
   assert.ok(cells.length >= 3, "種類ごとの結果がない");

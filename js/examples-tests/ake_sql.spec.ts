@@ -135,6 +135,13 @@ test("Ake SQL のサンプルで統計情報を保存し、集計する", async 
   const initialSql = await page.locator("textarea").inputValue();
   assert.ok(initialSql.includes("FROM rtc_stats"), "初期表示の SQL に FROM rtc_stats がない");
   assert.ok(!initialSql.includes("iceberg_scan"), "初期表示の SQL に iceberg_scan がある");
+  // SQL 入力欄の上に重ねたハイライト表示があり、キーワードに色が付いている
+  const highlightedSql = page.locator("[data-sql-highlight]");
+  assert.equal(await highlightedSql.count(), 1, "SQL 入力欄のハイライト表示がない");
+  assert.ok(
+    (await highlightedSql.locator("span[style]").count()) > 0,
+    "SQL 入力欄がハイライトされていない",
+  );
 
   // 以前の実行で残ったデータがあると、最初の集計結果が空であることを前提にできない。
   // ページの削除操作で空にしてから始める。Ake SQL モードの削除もここで確かめる
@@ -435,6 +442,12 @@ test("Ake SQL のサンプルで統計情報を保存し、集計する", async 
 
   // 入力した SQL を「今すぐ実行する」で実行できる
   await page.locator("textarea").fill("SELECT count(*) AS rows FROM rtc_stats");
+  // 入力した SQL に合わせて、ハイライト表示も更新される
+  assert.equal(
+    (await highlightedSql.textContent()) ?? "",
+    "SELECT count(*) AS rows FROM rtc_stats",
+    "SQL 入力欄のハイライト表示が入力内容と一致しない",
+  );
   await page.getByRole("button", { name: "今すぐ実行する" }).click();
   const counted = await waitUntil(
     "入力した SQL の集計結果が表示されること",

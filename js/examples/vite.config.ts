@@ -9,6 +9,7 @@ import { defineConfig } from "vite-plus";
 // - preact / @preact/signals: 画面の描画と状態の管理
 // - tailwindcss / @tailwindcss/vite: スタイル
 // - @duckdb/duckdb-wasm: DuckDB-Wasm のサンプルと暗号化のサンプルで、保存した Parquet ファイルの集計
+// - shiki: サンプルの SQL を構文ハイライトする
 export default defineConfig({
   // JSX は、tsconfig.json の jsx と jsxImportSource の指定に従って Preact 向けに変換される
   plugins: [tailwindcss()],
