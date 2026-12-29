@@ -64,7 +64,7 @@ result.columns[2];
 - スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`make_date`、`make_time`、`last_day`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`、`timezone`、`time_bucket`、`now`、`transaction_timestamp`、`get_current_timestamp`、`current_date`、`today`、`current_localtimestamp`、`current_localtime`
 - `TIMESTAMP` / `TIMESTAMPTZ` / `DATE` / `TIME` / `INTERVAL` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計
 - 裸の `current_timestamp` / `current_date` / `localtimestamp` / `localtime`
-- `DATE` / `TIME` / `TIMESTAMP` / `TIMESTAMPTZ` / `INTERVAL` の `date_part` / `EXTRACT` と、`TIMESTAMP` / `TIMESTAMPTZ` の成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
+- `DATE` / `TIME` / `TIMESTAMP` / `TIMESTAMPTZ` / `INTERVAL` の `date_part` / `EXTRACT` と成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
 - 時間型の算術演算、`INTERVAL` の加減算と乗除算と平均、現在時刻、`AT TIME ZONE`、IANA タイムゾーン名
 - 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
@@ -94,7 +94,7 @@ result.columns[2];
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
 - `UNPIVOT` のテーブル節 (`FROM t UNPIVOT (...)`)、`INCLUDE NULLS`、`COLUMNS(*)`、`ON` の式と `(a, b) AS 名前` のグループ化、複数の `VALUE` カラム、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`
 - `current_time` / `get_current_time` (`TIME WITH TIME ZONE`)、`infinity` / `-infinity`
-- `DATE` / `TIME` / `INTERVAL` に対する `date_trunc`、`epoch_ms`、`date_diff`、`date_sub`、`strftime`、成分関数
+- `TIME` に対する `date_trunc` と `strftime`、`INTERVAL` に対する `strftime` と `date_diff` と `date_sub`、時間型ごとに使えない成分関数
 - `date_part` の配列指定 (`date_part(['year', ...], ts)` の STRUCT を返す形)
 - `PIVOT` とその他の DuckDB 構文
 
@@ -248,7 +248,7 @@ Iceberg と Parquet の `date` と `time` のカラムは SQL の `DATE` と `TI
 
 `INTERVAL n UNIT`、`INTERVAL (expr) UNIT`、`INTERVAL 'n' UNIT` の数値構文も使える。単位は年、四半期、月、週、日、時、分、秒、ミリ秒、マイクロ秒、十年、世紀、千年紀のフル名と複数形だけで、`yr` などの短縮形は使えない。式を書く場合は括弧が必要で、`INTERVAL 1 + 2 DAY` は書けない。単位のない数値構文も拒否する。数値は年、四半期、月、週、日では `INTEGER` へ切り捨て、時と分では `BIGINT` へ切り捨て、秒とミリ秒ではマイクロ秒へ最近傍の偶数丸めをする。マイクロ秒は切り捨てる。たとえば `INTERVAL 1.5 HOUR` は `01:00:00`、`INTERVAL 1.5 SECOND` は `00:00:01.5` になる。文字列、真偽値、数値、NULL を数値の式として受け付ける。
 
-`DATE`、`TIME`、`INTERVAL` は `date_part` / `EXTRACT` に使える。`DATE` は `last_day` の引数にもできる。`epoch_ms`、`date_trunc`、`date_diff`、`date_sub`、`strftime`、成分関数には、まだ `TIMESTAMP` または `TIMESTAMPTZ` だけを渡せる。`TIME` の日付系の単位や `DATE` のタイムゾーン系の単位は実行時エラーになる。
+`DATE`、`TIME`、`INTERVAL` は `date_part` / `EXTRACT` に使える。`DATE` は `last_day` の引数にもできる。`DATE` は `epoch_ms`、`date_trunc`、`date_diff`、`date_sub`、`strftime`、成分関数にも渡せる。`date_trunc` は `DATE` を `TIMESTAMP` へ変換して切り捨てるため `TIMESTAMP` を返し、`TIMESTAMP` で表せない `DATE` は実行時エラーになる。`TIME` は `epoch_ms`、`date_diff`、`date_sub` と時刻の成分関数に、`INTERVAL` は `epoch_ms`、`date_trunc` と対応する成分関数に渡せる。`TIME` の `date_trunc` と `strftime`、`INTERVAL` の `strftime`、`date_diff`、`date_sub` は束縛時エラーになる。`TIME` の日付系の成分関数は束縛時エラー、`DATE` のタイムゾーン系の成分関数と `INTERVAL` の未対応の成分は実行時エラーになる。
 
 `CAST` と `TRY_CAST` では、`VARCHAR` と時間型および `INTERVAL` の相互変換、`TIMESTAMP` と `TIMESTAMPTZ`、`DATE` と `TIMESTAMP` / `TIMESTAMPTZ` の相互変換、`TIMESTAMP` から `TIME` への変換ができる。`INTERVAL` と数値や日付型の相互変換、`TIME` から `TIMESTAMP`、`TIMESTAMPTZ` から `TIME`、`DATE` と `TIME` の相互変換はできない。`TRY_CAST` は変換できない文字列で NULL を返す。暗黙変換は `TIMESTAMP` から `TIMESTAMPTZ`、`DATE` から `TIMESTAMP`、`DATE` から `TIMESTAMPTZ` だけで、`VARCHAR` と時間型や `INTERVAL` の間、`TIMESTAMPTZ` から `TIMESTAMP`、`TIME` と他の時間型、`INTERVAL` と他の型の暗黙変換はない。文字列と比較する場合は型リテラルか `CAST` を使う。
 
@@ -332,7 +332,7 @@ SELECT time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-01-15 12:34:56+00', 'Asia
 
 #### `epoch_ms`
 
-`epoch_ms` は、`TIMESTAMP` または `TIMESTAMPTZ` を渡すと、1970-01-01 00:00:00 からのミリ秒数を `BIGINT` で返す。マイクロ秒を 1000 で割り、負の値も 0 方向へ切り捨てる。`INTEGER` (`INT32`) と `BIGINT` (`INT64`) を渡すと、ミリ秒数として `TIMESTAMP` を返す。`NULL` は `TIMESTAMP` 型の NULL を返す。`HUGEINT`、`DECIMAL`、浮動小数点、文字列は受け付けない。ミリ秒からマイクロ秒への変換が範囲を超える場合は実行時エラーになる。
+`epoch_ms` は、`TIMESTAMP` または `TIMESTAMPTZ` を渡すと、1970-01-01 00:00:00 からのミリ秒数を `BIGINT` で返す。マイクロ秒を 1000 で割り、負の値も 0 方向へ切り捨てる。`DATE` は真夜中の日時として、`TIME` は真夜中からの経過時間として、`INTERVAL` は 1 か月を 30 日、1 日を 24 時間としてマイクロ秒へ換算してから 1000 で割り、いずれも `BIGINT` で返す。`INTEGER` (`INT32`) と `BIGINT` (`INT64`) を渡すと、ミリ秒数として `TIMESTAMP` を返す。型なしの `NULL` は `TIMESTAMP` 型の NULL を返す。`DATE`、`TIME`、`INTERVAL` の型付き NULL は `BIGINT` 型の NULL を返す。`HUGEINT`、`DECIMAL`、浮動小数点、文字列は受け付けない。ミリ秒からマイクロ秒への変換が範囲を超える場合は実行時エラーになる。
 
 #### `to_timestamp`
 
@@ -340,9 +340,11 @@ SELECT time_bucket(INTERVAL '1 day', TIMESTAMPTZ '2024-01-15 12:34:56+00', 'Asia
 
 #### `date_trunc`
 
-`date_trunc(part, ts)` は `ts` を `part` の単位で切り捨てる。`part` は `VARCHAR` または NULL、`ts` は `TIMESTAMP` または `TIMESTAMPTZ` で、結果の型は `ts` と同じになる。`part` または `ts` が NULL の場合は NULL を返す。`ts` が型なしの NULL の場合は束縛時エラーになる。`part` の大文字小文字は区別しない。未対応の `part` は実行時エラーになる。
+`date_trunc(part, ts)` は `ts` を `part` の単位で切り捨てる。`part` は `VARCHAR` または NULL、`ts` は `DATE`、`TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL` のいずれかでなければならない。`DATE` は `TIMESTAMP` へ変換して切り捨て、結果は `TIMESTAMP` になる。`TIMESTAMP` と `TIMESTAMPTZ` の結果の型は入力と同じで、`INTERVAL` は `INTERVAL` を返す。`part` または `ts` が NULL の場合は NULL を返す。`ts` が型なしの NULL の場合は束縛時エラーになる。`TIME` は束縛時エラーになる。`part` の大文字小文字は区別しない。未対応の `part` は実行時エラーになる。
 
 `TIMESTAMPTZ` は UTC で切り捨てる。日や週、月、四半期、年などの切り捨ては、負の値でも床方向へ行う。週は月曜始まり、四半期は四半期の初日になる。世紀、十年、千年紀は年を 0 方向へ切り捨てる。
+
+`INTERVAL` では、暦月と暦日とマイクロ秒をそれぞれ 0 方向へ切り捨てる。年、四半期、十年、世紀、千年紀は月を 12、3、120、1,200、12,000 の幅で切り捨て、月の単位では日とマイクロ秒を、週の単位ではマイクロ秒を落とす。週は日を 7 の幅で切り捨てる。日は日を残してマイクロ秒を落とし、時からマイクロ秒まではマイクロ秒を各幅で切り捨てる。たとえば `date_trunc('hour', INTERVAL '1 day 2 hours 3 minutes')` は `1 day 02:00:00` になる。
 
 | 単位 | 主な別名 |
 | --- | --- |
@@ -409,7 +411,7 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 
 #### 成分関数
 
-`year(ts)`、`month(ts)`、`day(ts)` などの成分関数は、`ts` から 1 つの成分を取り出す。引数は 1 つで、`TIMESTAMP` または `TIMESTAMPTZ` を受け付ける。`ts` が型付きの NULL の場合は、各関数の戻り値型の NULL を返す。
+`year(ts)`、`month(ts)`、`day(ts)` などの成分関数は、`ts` から 1 つの成分を取り出す。引数は 1 つで、`DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ`、`INTERVAL` のうち、関数ごとに DuckDB が受け付ける型だけを受け付ける。`DATE` はすべての成分関数、`TIME` は `hour`、`minute`、`second`、`millisecond`、`microsecond`、`nanosecond`、`timezone`、`timezone_hour`、`timezone_minute`、`epoch`、`epoch_us`、`epoch_ns`、`INTERVAL` は `dayname`、`monthname`、`julian`、`isfinite` 以外の成分関数を受け付ける。それ以外の型の組み合わせは束縛時エラーになる。`ts` が型付きの NULL の場合は、各関数の戻り値型の NULL を返す。
 
 - `year`、`quarter`、`month`、`week`、`weekofyear`、`day`、`dayofmonth`、`hour`、`minute`、`second`、`millisecond`、`microsecond`、`nanosecond`、`dayofweek`、`weekday`、`dayofyear`、`isodow`、`isoyear`、`century`、`decade`、`millennium`、`era`、`timezone`、`timezone_hour`、`timezone_minute`、`yearweek`、`epoch_us`、`epoch_ns` は `BIGINT` を返す。
 - `epoch` と `julian` は `DOUBLE` を返す。
@@ -418,7 +420,11 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 
 `weekofyear` は `week`、`weekday` は `dayofweek`、`dayofmonth` は `day` の別名である。`week` は ISO 週、`dayofweek` は日曜を 0、`isodow` は月曜を 1 とする。`millisecond`、`microsecond`、`nanosecond` は秒の分を含み、`nanosecond` はマイクロ秒の精度に合わせて 1000 の倍数になる。`epoch` は秒、`epoch_us` はマイクロ秒、`epoch_ns` はナノ秒を返す。`epoch_ns` は `BIGINT` に収まらない値を実行時エラーにする。
 
-`yearweek` は ISO 年と週をまとめた整数で、紀元後は `年 * 100 + 週`、紀元前と年 0 は `年 * 100 - 週` になる。`timezone`、`timezone_hour`、`timezone_minute` は UTC 固定なので常に 0 を返す。`dayname` は `Sunday` などの英語名、`monthname` は `January` などの英語名を返す。
+`yearweek` は ISO 年と週をまとめた整数で、紀元後は `年 * 100 + 週`、紀元前と年 0 は `年 * 100 - 週` になる。`timezone`、`timezone_hour`、`timezone_minute` は `TIME` と `TIMESTAMP` 系では UTC 固定なので常に 0 を返すが、`DATE` と `INTERVAL` では実行時エラーになる。`dayname` は `Sunday` などの英語名、`monthname` は `January` などの英語名を返す。
+
+`DATE`、`TIME`、`INTERVAL` に対する成分関数の計算は `date_part` と同じ規則に従う。`DATE` の `hour` から `microsecond` は 0 になり、`DATE` の範囲全体を扱えるため TIMESTAMP で表せない日付でも日付の成分を取り出せる。`TIME` の日付系の成分と、`INTERVAL` の `dayname`、`monthname`、`julian`、`isfinite` は束縛時エラーになる。`INTERVAL` の `week`、`weekofyear`、`dayofweek`、`weekday`、`dayofyear`、`isodow`、`isoyear`、`era`、`timezone`、`timezone_hour`、`timezone_minute`、`yearweek` は実行時エラーになる。
+
+`INTERVAL` の `epoch_us` と `epoch_ns` は、1 か月を 30 日、1 日を 24 時間として換算したマイクロ秒とナノ秒を返す。`epoch` は 1 年を 365.25 日、1 か月を 30 日として換算する。`DATE` の `epoch_us` と `epoch_ns` は `DATE` の範囲全体を扱える範囲で計算し、`BIGINT` を超える場合は実行時エラーになる。
 
 `dayname(NULL)`、`monthname(NULL)`、`julian(NULL)`、`isfinite(NULL)` のように型なしの NULL も DuckDB と同じく受け付けて NULL を返す。それ以外の成分関数は型なしの NULL を束縛で拒否する。
 
@@ -426,7 +432,7 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 
 #### `date_diff` と `date_sub`
 
-`date_diff(part, start, end)` と別名の `datediff` は、`start` と `end` の間でまたいだ `part` の境界の数を `BIGINT` で返す。`date_sub(part, start, end)` と別名の `datesub` は、`start` と `end` の間にある完了した `part` の区間の数を `BIGINT` で返す。`part` は `VARCHAR` または NULL、`start` と `end` は `TIMESTAMP` または `TIMESTAMPTZ` でなければならない。`TIMESTAMP` と `TIMESTAMPTZ` を混ぜられる。両方の日時に型なしの NULL を書いた場合は束縛時エラーになる。片方だけ型なしの NULL の場合は、もう片方の型に合わせて NULL を返す。
+`date_diff(part, start, end)` と別名の `datediff` は、`start` と `end` の間でまたいだ `part` の境界の数を `BIGINT` で返す。`date_sub(part, start, end)` と別名の `datesub` は、`start` と `end` の間にある完了した `part` の区間の数を `BIGINT` で返す。`part` は `VARCHAR` または NULL、`start` と `end` は `DATE`、`TIME`、`TIMESTAMP`、`TIMESTAMPTZ` でなければならない。`TIME` は `TIME` どうしでのみ組み合わせられ、`DATE`、`TIMESTAMP`、`TIMESTAMPTZ` は互いに混ぜられる。`DATE` と `TIMESTAMP` 系を混ぜた場合は共通型へ変換する。`INTERVAL` は受け付けない。両方の日時に型なしの NULL を書いた場合は束縛時エラーになる。片方だけ型なしの NULL の場合は、もう片方の型に合わせて NULL を返す。
 
 どれかの引数が NULL なら NULL を返す。単位が未対応でも、引数に NULL がある場合は NULL になる。未対応の単位は、引数がそろっているときに実行時エラーになる。単位の大文字小文字は区別しない。
 
@@ -455,11 +461,13 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 
 たとえば 2024 年 1 月 1 日 12:00 から 2024 年 3 月 1 日 00:00 は、`date_diff` の `month` が 2、`date_sub` の `month` が 1 になる。1 月 1 日 12:00 から 2025 年 1 月 1 日 00:00 は、`date_diff` の `year` が 1、`date_sub` の `year` が 0 になる。
 
-`date_part` と意味が異なる別名がある。`dow`、`weekday`、`dayofweek`、`isodow`、`doy`、`dayofyear`、`dayofmonth`、`julian` は日の差、`epoch` は秒の差を数える。`weekofyear` は `week` と同じである。`date_diff` の `isoyear` は ISO 週の年を使うが、`date_sub` の `isoyear` は `year` と同じく暦年を使う。`era`、`timezone`、`timezone_hour`、`timezone_minute`、`nanosecond` は未対応である。`DATE` と `TIME` に対する差も未対応である。マイクロ秒の差が `BIGINT` の範囲を超える場合は実行時エラーになる。
+`date_part` と意味が異なる別名がある。`dow`、`weekday`、`dayofweek`、`isodow`、`doy`、`dayofyear`、`dayofmonth`、`julian` は日の差、`epoch` は秒の差を数える。`weekofyear` は `week` と同じである。`date_diff` の `isoyear` は ISO 週の年を使うが、`date_sub` の `isoyear` は `year` と同じく暦年を使う。`era`、`timezone`、`timezone_hour`、`timezone_minute`、`nanosecond` は未対応である。`TIME` では `microsecond`、`millisecond`、`second`、`minute`、`hour` と別名の `epoch` だけを使え、日以上の単位は実行時エラーになる。`DATE` の `date_diff` は、`day` と `week` と月以上の単位を日数と暦の成分から計算し、マイクロ秒から `hour` までは `DATE` をマイクロ秒へ変換してから計算する。`date_sub` の `DATE` は `TIMESTAMP` へ変換してから計算するため、`TIMESTAMP` で表せない `DATE` は実行時エラーになる。マイクロ秒の差が `BIGINT` の範囲を超える場合は実行時エラーになる。
 
 #### `strftime`
 
-`strftime(ts, format)` と `strftime(format, ts)` は、`ts` を `format` に従って `VARCHAR` へ整形する。`ts` は `TIMESTAMP` または `TIMESTAMPTZ`、`format` は `VARCHAR` または NULL の定数式でなければならない。定数式はカラムや集計、ウィンドウ、サブクエリを参照しない式で、`lower('%Y')` や `'%Y' || '-%m'` などを使える。`format` がカラムを参照する場合は束縛時エラーになる。`ts` と `format` のどちらかが NULL なら NULL を返す。両方とも型なしの NULL の場合は束縛時エラーになる。
+`strftime(ts, format)` と `strftime(format, ts)` は、`ts` を `format` に従って `VARCHAR` へ整形する。`ts` は `DATE`、`TIMESTAMP`、`TIMESTAMPTZ`、`format` は `VARCHAR` または NULL の定数式でなければならない。`TIME` と `INTERVAL` は束縛時エラーになる。定数式はカラムや集計、ウィンドウ、サブクエリを参照しない式で、`lower('%Y')` や `'%Y' || '-%m'` などを使える。`format` がカラムを参照する場合は束縛時エラーになる。`ts` と `format` のどちらかが NULL なら NULL を返す。型なしの NULL と定数の `VARCHAR` 書式の組み合わせは、日時の側を NULL として解決する。両方とも型なしの NULL の場合は束縛時エラーになる。
+
+`DATE` は真夜中の日時として扱い、`%Z` は空、`%z` は `+00` になる。`DATE` の範囲全体を扱えるため、TIMESTAMP で表せない日付でも整形できる。
 
 書式は英文の曜日名と月名を使い、ロケールに依存しない。`%` の後に指定子を書く。指定子以外の文字はそのまま出力し、`%%` は `%` になる。次の指定子を扱う。
 
@@ -488,12 +496,12 @@ DuckDB 2.0.1 が受理する別名も受け付ける。`m` は分、`w` と `wee
 | `%y`、`%-y` | 年の下 2 桁 (00〜99)。年は絶対値で、`%-y` は 0 詰めなし |
 | `%Y` | 年 |
 | `%z` | UTC からのオフセット。UTC 固定なので常に `+00` |
-| `%Z` | タイムゾーン名。`TIMESTAMP` では空、`TIMESTAMPTZ` では `UTC` |
+| `%Z` | タイムゾーン名。`DATE` と `TIMESTAMP` では空、`TIMESTAMPTZ` では `UTC` |
 | `%%` | `%` |
 
 `%Y` と `%G` は、0 から 9999 までの年を 4 桁に 0 詰めし、それ以外の年は符号付きの十進数にする。年 0 は `0000`、紀元前の年は `-1` のようになる。`%y` は年の絶対値の下 2 桁になり、`%c` と `%x` も同じ `%Y` の規則で年を出す。これは TIMESTAMP の通常の文字列化が使う `(BC)` 表記とは異なる。`%U` と `%W` は年始の最初の日曜または月曜より前が `00` になる。`%V` は ISO 週番号なので、ISO 週の年には `%G` を使う。
 
-`%-` の修飾子は `d`、`H`、`I`、`j`、`m`、`M`、`S`、`y` だけに付けられる。空の書式を書いたり、それ以外の指定子に `%-` を付けたり、未対応の指定子や末尾の `%` を書いたりすると、日時が NULL でないときに実行時エラーになる。`DATE` と `TIME` に対する `strftime` も未対応である。
+`%-` の修飾子は `d`、`H`、`I`、`j`、`m`、`M`、`S`、`y` だけに付けられる。空の書式を書いたり、それ以外の指定子に `%-` を付けたり、未対応の指定子や末尾の `%` を書いたりすると、日時が NULL でないときに実行時エラーになる。`TIME` と `INTERVAL` に対する `strftime` は束縛時エラーになる。
 
 #### `strptime` と `try_strptime`
 

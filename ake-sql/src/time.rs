@@ -449,8 +449,76 @@ pub(crate) fn format_time(micros: i64) -> String {
 
 /// DATE の日数を、1970-01-01 00:00:00 からのマイクロ秒へ変換する。
 pub(crate) fn date_to_micros(days: i32) -> Result<i64, TimeError> {
+    days_to_micros(i64::from(days))
+}
+
+/// 1970-01-01 からの日数を、1970-01-01 00:00:00 からのマイクロ秒へ変換する。
+fn days_to_micros(days: i64) -> Result<i64, TimeError> {
     let micros = i128::from(days) * i128::from(MICROS_PER_DAY);
     i64::try_from(micros).map_err(|_| TimeError::OutOfRange)
+}
+
+/// DATE の日数を、1970-01-01 00:00:00 からのマイクロ秒数へ変換する。
+///
+/// DuckDB の `epoch_us(DATE)` と同じく、DATE の範囲全体を扱える場合は
+/// マイクロ秒を `BIGINT` で返し、範囲を超える場合はエラーにする。
+pub(crate) fn date_epoch_us(days: i32) -> Result<i64, TimeError> {
+    days_to_micros(i64::from(days))
+}
+
+/// DATE の日数を、1970-01-01 00:00:00 からのナノ秒数へ変換する。
+pub(crate) fn date_epoch_ns(days: i32) -> Result<i64, TimeError> {
+    date_epoch_us(days)?
+        .checked_mul(1_000)
+        .ok_or(TimeError::OutOfRange)
+}
+
+/// INTERVAL を、1 か月を 30 日、1 日を 24 時間としてマイクロ秒へ換算する。
+fn interval_to_micros(interval: &Interval) -> Result<i64, TimeError> {
+    let months = i128::from(interval.months()) * 30 * i128::from(MICROS_PER_DAY);
+    let days = i128::from(interval.days()) * i128::from(MICROS_PER_DAY);
+    let total = months
+        .checked_add(days)
+        .and_then(|value| value.checked_add(i128::from(interval.micros())))
+        .ok_or(TimeError::OutOfRange)?;
+    i64::try_from(total).map_err(|_| TimeError::OutOfRange)
+}
+
+/// INTERVAL を、1970-01-01 00:00:00 からのマイクロ秒数へ換算する。
+///
+/// DuckDB の `epoch_us(INTERVAL)` と同じく、1 か月を 30 日、1 日を 24 時間として
+/// 換算する。結果が `BIGINT` の範囲を超える場合はエラーにする。
+pub(crate) fn interval_epoch_us(interval: &Interval) -> Result<i64, TimeError> {
+    interval_to_micros(interval)
+}
+
+/// INTERVAL を、1970-01-01 00:00:00 からのナノ秒数へ換算する。
+pub(crate) fn interval_epoch_ns(interval: &Interval) -> Result<i64, TimeError> {
+    interval_epoch_us(interval)?
+        .checked_mul(1_000)
+        .ok_or(TimeError::OutOfRange)
+}
+
+/// INTERVAL を、エポックからのミリ秒数へ換算する。
+///
+/// DuckDB の `epoch_ms(INTERVAL)` と同じく、1 か月を 30 日、1 日を 24 時間として
+/// 換算し、マイクロ秒からミリ秒への端数は 0 方向へ切り捨てる。
+pub(crate) fn interval_epoch_ms(interval: &Interval) -> Result<i64, TimeError> {
+    let months = i128::from(interval.months()) * 30 * i128::from(MICROS_PER_DAY);
+    let days = i128::from(interval.days()) * i128::from(MICROS_PER_DAY);
+    let micros = months
+        .checked_add(days)
+        .and_then(|value| value.checked_add(i128::from(interval.micros())))
+        .ok_or(TimeError::OutOfRange)?;
+    i64::try_from(micros / 1_000).map_err(|_| TimeError::OutOfRange)
+}
+
+/// INTERVAL の秒の成分 (マイクロ秒を含む) をナノ秒で返す。
+pub(crate) fn interval_nanosecond(interval: &Interval) -> i64 {
+    let micros = interval.micros();
+    let second = (micros / MICROS_PER_SECOND) % 60;
+    let micro = micros % MICROS_PER_SECOND;
+    second * 1_000_000_000 + micro * 1_000
 }
 
 /// TIMESTAMP または TIMESTAMPTZ のマイクロ秒から、DATE の日数を取り出す。
@@ -539,6 +607,11 @@ const MONTH_NAMES: [&str; 12] = [
 /// DuckDB の `dayname` と同じく、日曜を `"Sunday"` とする。
 pub(crate) fn day_name(micros: i64) -> &'static str {
     let (days, _) = split_micros(micros);
+    day_name_from_days(days)
+}
+
+/// 1970-01-01 からの日数で表した日付の曜日名を返す。
+pub(crate) fn day_name_from_days(days: i64) -> &'static str {
     let sunday_based = (weekday_from_days(days) + 1) % 7;
     WEEKDAY_NAMES[sunday_based as usize]
 }
@@ -548,6 +621,11 @@ pub(crate) fn day_name(micros: i64) -> &'static str {
 /// DuckDB の `monthname` と同じく、1 月を `"January"` とする。
 pub(crate) fn month_name(micros: i64) -> &'static str {
     let (days, _) = split_micros(micros);
+    month_name_from_days(days)
+}
+
+/// 1970-01-01 からの日数で表した日付の月名を返す。
+pub(crate) fn month_name_from_days(days: i64) -> &'static str {
     let (_, month, _) = civil_from_days(days);
     MONTH_NAMES[(month - 1) as usize]
 }
@@ -574,7 +652,7 @@ pub(crate) fn year_week(micros: i64) -> i64 {
 }
 
 /// 1970-01-01 からの日数で表した日付の `yearweek` を返す。
-fn year_week_from_days(days: i64) -> i64 {
+pub(crate) fn year_week_from_days(days: i64) -> i64 {
     let (year, week) = iso_week(days);
     if year > 0 {
         year * 100 + week
@@ -787,6 +865,23 @@ pub(crate) fn format_strftime(
     format: &str,
 ) -> Result<String, StrftimeError> {
     let (days, time_of_day) = split_micros(micros);
+    format_strftime_fields(days, time_of_day, is_timestamptz, format)
+}
+
+/// DATE を DuckDB の `strftime` と同じ書式で文字列へ整形する。
+///
+/// DATE は真夜中の日時として扱い、`%Z` は空、`%z` は `+00` になる。
+pub(crate) fn format_strftime_date(days: i32, format: &str) -> Result<String, StrftimeError> {
+    format_strftime_fields(i64::from(days), 0, false, format)
+}
+
+/// 日数と 1 日の中のマイクロ秒から、日時を書式に従って整形する。
+fn format_strftime_fields(
+    days: i64,
+    time_of_day: i64,
+    is_timestamptz: bool,
+    format: &str,
+) -> Result<String, StrftimeError> {
     let (year, month, day) = civil_from_days(days);
     let hour = time_of_day / MICROS_PER_HOUR;
     let minute = (time_of_day / MICROS_PER_MINUTE) % 60;
@@ -801,8 +896,8 @@ pub(crate) fn format_strftime(
     // 日曜始まりと月曜始まりの週番号。年始の日曜または月曜より前は 0 週になる。
     let week_sunday = (day_of_year + 6 - sunday_weekday) / 7;
     let week_monday = (day_of_year + 7 - iso_weekday) / 7;
-    let full_weekday = day_name(micros);
-    let full_month = month_name(micros);
+    let full_weekday = day_name_from_days(days);
+    let full_month = month_name_from_days(days);
     let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
     let mut result = String::new();
     for item in parse_time_format(format)? {
@@ -2074,6 +2169,35 @@ impl DateTruncPart {
             }
         }
     }
+
+    /// INTERVAL をこの単位で切り捨てる。
+    ///
+    /// 暦月と暦日は 0 方向へ切り捨て、マイクロ秒は 1 日の中の時刻ではなく
+    /// INTERVAL のマイクロ秒フィールド全体を 0 方向へ切り捨てる。月の単位では
+    /// 日とマイクロ秒を落とし、週の単位ではマイクロ秒も落とす。DuckDB 2.0.1 の
+    /// `date_trunc(part, INTERVAL)` と同じ挙動にする。
+    pub(crate) fn truncate_interval(self, interval: Interval) -> Interval {
+        let truncate_i32 = |value: i32, width: i32| value - value % width;
+        let truncate_i64 = |value: i64, width: i64| value - value % width;
+        let months = interval.months();
+        let days = interval.days();
+        let micros = interval.micros();
+        match self {
+            Self::Millennium => Interval::new(truncate_i32(months, 12_000), 0, 0),
+            Self::Century => Interval::new(truncate_i32(months, 1_200), 0, 0),
+            Self::Decade => Interval::new(truncate_i32(months, 120), 0, 0),
+            Self::Year => Interval::new(truncate_i32(months, 12), 0, 0),
+            Self::Quarter => Interval::new(truncate_i32(months, 3), 0, 0),
+            Self::Month => Interval::new(months, 0, 0),
+            Self::Week => Interval::new(months, truncate_i32(days, 7), 0),
+            Self::Day => Interval::new(months, days, 0),
+            Self::Hour => Interval::new(months, days, truncate_i64(micros, MICROS_PER_HOUR)),
+            Self::Minute => Interval::new(months, days, truncate_i64(micros, MICROS_PER_MINUTE)),
+            Self::Second => Interval::new(months, days, truncate_i64(micros, MICROS_PER_SECOND)),
+            Self::Millisecond => Interval::new(months, days, truncate_i64(micros, 1_000)),
+            Self::Microsecond => interval,
+        }
+    }
 }
 
 /// `date_part` が取り出す日時の成分。
@@ -2264,7 +2388,7 @@ impl DatePartSpec {
     /// 日付系の成分を、1970-01-01 からの日数から取り出す。
     ///
     /// 日付系でない単位なら `None` を返す。
-    fn extract_date_integer(self, days: i64) -> Option<i64> {
+    pub(crate) fn extract_date_integer(self, days: i64) -> Option<i64> {
         let (year, month, day) = civil_from_days(days);
         Some(match self {
             Self::Year => year,
@@ -2474,6 +2598,17 @@ impl DateDiffUnit {
             .find_map(|(alias, unit)| alias.eq_ignore_ascii_case(name).then_some(*unit))
     }
 
+    /// TIME と TIME の差に使える単位かどうかを返す。
+    ///
+    /// DuckDB の `date_diff` と `date_sub` は TIME に対して時刻の単位だけを受け付け、
+    /// 日以上の単位は実行時エラーにする。
+    pub(crate) fn supports_time(self) -> bool {
+        matches!(
+            self,
+            Self::Microsecond | Self::Millisecond | Self::Second | Self::Minute | Self::Hour
+        )
+    }
+
     /// `date_diff` と同じく、開始から終了までにまたいだ単位の境界の数を返す。
     ///
     /// マイクロ秒から日までは、両方の日時を単位の境界へ切り捨ててから引く。
@@ -2506,26 +2641,58 @@ impl DateDiffUnit {
             | Self::Millennium => {
                 let (start_year, start_month, _, _) = date_time_fields(start);
                 let (end_year, end_month, _, _) = date_time_fields(end);
-                let value = match self {
-                    Self::Month => {
-                        (end_year * 12 + end_month - 1) - (start_year * 12 + start_month - 1)
-                    }
-                    Self::Quarter => {
-                        // DuckDB は月の通し番号を 3 で 0 方向へ割った差を使う。
-                        // 紀元前では単純な四半期番号の差と一致しない。
-                        (end_year * 12 + end_month - 1) / 3
-                            - (start_year * 12 + start_month - 1) / 3
-                    }
-                    Self::Year => end_year - start_year,
-                    Self::IsoYear => {
-                        iso_week(split_micros(end).0).0 - iso_week(split_micros(start).0).0
-                    }
-                    Self::Decade => end_year / 10 - start_year / 10,
-                    Self::Century => end_year / 100 - start_year / 100,
-                    Self::Millennium => end_year / 1_000 - start_year / 1_000,
-                    _ => unreachable!("成分の差を取る分岐だけを通る"),
-                };
-                Ok(value)
+                Ok(calendar_boundary_difference(
+                    self,
+                    split_micros(start).0,
+                    start_year,
+                    start_month,
+                    split_micros(end).0,
+                    end_year,
+                    end_month,
+                ))
+            }
+        }
+    }
+
+    /// `date_diff` の DATE 版。両方の値を日数として扱う。
+    ///
+    /// DuckDB と同じく、マイクロ秒から時の差は両方の DATE をマイクロ秒へ変換して
+    /// から計算するため、TIMESTAMP で表せない DATE では実行時エラーになる。日の差は
+    /// 日数のまま計算し、月以上の単位は暦の成分から計算する。
+    pub(crate) fn boundary_difference_date(
+        self,
+        start_days: i64,
+        end_days: i64,
+    ) -> Result<i64, TimeError> {
+        match self {
+            Self::Microsecond | Self::Millisecond | Self::Second | Self::Minute | Self::Hour => {
+                self.boundary_difference(days_to_micros(start_days)?, days_to_micros(end_days)?)
+            }
+            Self::Day => end_days
+                .checked_sub(start_days)
+                .ok_or(TimeError::OutOfRange),
+            Self::Week => end_days
+                .checked_sub(start_days)
+                .ok_or(TimeError::OutOfRange)
+                .map(|days| days / 7),
+            Self::Month
+            | Self::Quarter
+            | Self::Year
+            | Self::IsoYear
+            | Self::Decade
+            | Self::Century
+            | Self::Millennium => {
+                let (start_year, start_month, _) = civil_from_days(start_days);
+                let (end_year, end_month, _) = civil_from_days(end_days);
+                Ok(calendar_boundary_difference(
+                    self,
+                    start_days,
+                    start_year,
+                    start_month,
+                    end_days,
+                    end_year,
+                    end_month,
+                ))
             }
         }
     }
@@ -2577,6 +2744,36 @@ impl DateDiffUnit {
                 i64::try_from(count).map_err(|_| TimeError::OutOfRange)
             }
         }
+    }
+}
+
+/// 暦の成分から、月以上の単位でまたいだ境界の数を返す。
+///
+/// 日数は ISO 週の年を求めるために使う。月と四半期の割り算は 0 方向へ切り捨てる。
+fn calendar_boundary_difference(
+    unit: DateDiffUnit,
+    start_days: i64,
+    start_year: i64,
+    start_month: i64,
+    end_days: i64,
+    end_year: i64,
+    end_month: i64,
+) -> i64 {
+    match unit {
+        DateDiffUnit::Month => {
+            (end_year * 12 + end_month - 1) - (start_year * 12 + start_month - 1)
+        }
+        DateDiffUnit::Quarter => {
+            // DuckDB は月の通し番号を 3 で 0 方向へ割った差を使う。
+            // 紀元前では単純な四半期番号の差と一致しない。
+            (end_year * 12 + end_month - 1) / 3 - (start_year * 12 + start_month - 1) / 3
+        }
+        DateDiffUnit::Year => end_year - start_year,
+        DateDiffUnit::IsoYear => iso_week(end_days).0 - iso_week(start_days).0,
+        DateDiffUnit::Decade => end_year / 10 - start_year / 10,
+        DateDiffUnit::Century => end_year / 100 - start_year / 100,
+        DateDiffUnit::Millennium => end_year / 1_000 - start_year / 1_000,
+        _ => unreachable!("暦の成分を使う単位だけを通る"),
     }
 }
 
