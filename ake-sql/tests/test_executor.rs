@@ -3,6 +3,9 @@
 //! パーサー、binder、executor を公開 API でつないで、DuckDB の挙動に合わせた
 //! 結果を確かめる。
 
+#[path = "helpers/single.rs"]
+mod single;
+
 use ake_sql::batch::Batch;
 use ake_sql::binder::bind;
 use ake_sql::exec_error::ExecErrorKind;
@@ -118,14 +121,16 @@ fn run_with(sql: &str, batches: Vec<Batch>) -> QueryResult {
 }
 
 fn run(sql: &str) -> QueryResult {
-    run_with(sql, vec![input()])
+    let statement = parse(sql).expect("解析できる");
+    let plan = bind(&schema(), &statement).expect("束縛できる");
+    single::execute(&plan, "events", vec![input()], sql).expect("実行できる")
 }
 
 fn run_error(sql: &str) -> ExecErrorKind {
     let schema = schema();
     let statement = parse(sql).expect("解析できる");
     let plan = bind(&schema, &statement).expect("束縛できる");
-    execute(&plan, vec![input()])
+    single::execute(&plan, "events", vec![input()], sql)
         .expect_err("実行できない")
         .kind
 }

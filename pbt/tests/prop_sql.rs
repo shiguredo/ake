@@ -4,6 +4,7 @@
 //! プランの実行結果が一致することを確かめる。最適化は問い合わせに必要なカラムだけを
 //! スキャンに残し、式のカラム位置を詰め直すため、その前後で意味が変わってはならない。
 //! あわせて、最適化を 2 回呼んでも結果が変わらないことを確かめる。
+//! 入力バッチの分割とストリーミング実行でも結果が変わらないことを確かめる。
 
 use std::cell::Cell as Counter;
 use std::fmt::Write as _;
@@ -11,9 +12,10 @@ use std::fmt::Write as _;
 use ake_sql::batch::Batch;
 use ake_sql::binder::bind;
 use ake_sql::decimal::Decimal;
-use ake_sql::executor::execute;
+use ake_sql::exec_error::ExecError;
+use ake_sql::executor::{QueryResult, StreamingQuery, execute, is_streamable_plan};
 use ake_sql::interval::Interval;
-use ake_sql::optimize::optimize;
+use ake_sql::optimize::{optimize, optimize_plan};
 use ake_sql::parser::parse;
 use ake_sql::plan::{LogicalPlan, QueryPlan};
 use ake_sql::schema::{ColumnDef, TableSchema};
@@ -252,6 +254,39 @@ fn sample_limit_offset(ctx: &mut noprop::TestCaseContext, sql: &mut String) {
     }
 }
 
+/// 行をランダムな境界で複数のバッチに分ける。
+///
+/// 境界を重複させることで空バッチも混ぜる。行が 0 件の場合も空バッチが 1 つ以上できる。
+fn sample_split_batches(
+    ctx: &mut noprop::TestCaseContext,
+    rows: &[Vec<Value>],
+    data_types: &[Type],
+) -> Vec<Batch> {
+    let split_count = noprop::sample_usize_in(ctx, 1..=4);
+    let mut boundaries = Vec::new();
+    boundaries.push(0);
+    for _ in 0..split_count {
+        boundaries.push(noprop::sample_usize_in(ctx, 0..=rows.len()));
+    }
+    boundaries.push(rows.len());
+    boundaries.sort_unstable();
+    let mut batches = Vec::new();
+    for pair in boundaries.windows(2) {
+        let part = rows[pair[0]..pair[1]].to_vec();
+        batches.push(Batch::from_rows(part, data_types).expect("生成した行はスキーマに一致する"));
+    }
+    if noprop::sample_bool(ctx) {
+        batches.insert(
+            0,
+            Batch::from_rows(Vec::new(), data_types).expect("空のバッチを作れる"),
+        );
+    }
+    if noprop::sample_bool(ctx) {
+        batches.push(Batch::from_rows(Vec::new(), data_types).expect("空のバッチを作れる"));
+    }
+    batches
+}
+
 /// 任意のスキーマと行に対して必ず束縛できる問い合わせを 1 つ生成する。
 ///
 /// 比較や算術演算子は型の組み合わせによって束縛に失敗しうるため使わず、カラム参照、
@@ -418,6 +453,112 @@ fn prop_optimize_preserves_execution_results() -> noprop::TestResult {
         ("ORDER BY を含む問い合わせ", &ordered_queries),
         ("WHERE を含む問い合わせ", &filtered_queries),
         ("カラムを間引いたスキャン", &pruned_scans),
+    ] {
+        assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
+    }
+    Ok(())
+}
+
+/// 2 つの実行結果が同じであることを確かめる。
+fn assert_same(
+    expected: &Result<QueryResult, ExecError>,
+    actual: &Result<QueryResult, ExecError>,
+    sql: &str,
+) {
+    match (expected, actual) {
+        (Ok(expected), Ok(actual)) => {
+            assert_eq!(actual, expected, "実行結果が一致する\nSQL: {sql}");
+        }
+        (Err(expected), Err(actual)) => {
+            assert_eq!(
+                actual.kind, expected.kind,
+                "実行エラーの種類が一致する\nSQL: {sql}"
+            );
+            assert_eq!(
+                actual.message, expected.message,
+                "実行エラーの説明が一致する\nSQL: {sql}"
+            );
+        }
+        (expected, actual) => {
+            panic!("実行の成否が変わった\nSQL: {sql}\nexpected={expected:?}\nactual={actual:?}");
+        }
+    }
+}
+
+/// 入力バッチを分割しても実行結果が変わらないことと、ストリーミング実行でも同じ結果になることを確かめる。
+///
+/// スキャン層はデータファイルごとにバッチを渡す。同じ行を複数のバッチに分けて渡した
+/// 場合でも、1 バッチで渡した場合と同じ結果になることを確かめる。単一テーブルの
+/// ストリーミング対象のプランは `StreamingQuery` でも同じ結果になることを確かめる。
+#[test]
+fn prop_batch_splits_preserve_execution_results() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("AKE_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+
+    // 以下の計数は、対象の領域に実際に到達して検証できたことを確かめるためのものである
+    let split_queries = Counter::new(0usize);
+    let empty_batches = Counter::new(0usize);
+    let streaming_queries = Counter::new(0usize);
+
+    runner.run(512, |ctx| {
+        let schema = sample_schema(ctx);
+        let rows = sample_rows(ctx, &schema);
+        let data_types: Vec<Type> = schema
+            .columns
+            .iter()
+            .map(|column| column.data_type)
+            .collect();
+        let batch =
+            Batch::from_rows(rows.clone(), &data_types).expect("生成した行はスキーマに一致する");
+        let sql = sample_query(ctx, schema.columns.len());
+        let statement = parse(&sql).expect("生成した SQL は解析できる");
+        let plan = bind(&schema, &statement).expect("生成した SQL は束縛できる");
+
+        // 1 バッチで実行した結果を基準にする
+        let expected = execute(&plan, vec![batch]);
+
+        // 行を複数のバッチに分けて、空バッチも混ぜて実行する
+        let batches = sample_split_batches(ctx, &rows, &data_types);
+        if batches.iter().any(|batch| batch.num_rows == 0) {
+            empty_batches.set(empty_batches.get() + 1);
+        }
+        let actual = execute(&plan, batches.clone());
+        assert_same(&expected, &actual, &sql);
+        split_queries.set(split_queries.get() + 1);
+
+        // 単一テーブルのストリーミング対象のプランは StreamingQuery でも同じ結果になる
+        if is_streamable_plan(&plan.plan) {
+            let optimized = optimize_plan(&plan);
+            let projection = optimized
+                .table_projections
+                .get("t")
+                .expect("ストリーミング対象のテーブルには投影がある")
+                .clone();
+            // スキャン層と同じように、最適化したプランが読むカラムだけを射影する
+            let projected: Vec<Batch> = batches
+                .iter()
+                .map(|batch| {
+                    batch
+                        .select_columns(&projection)
+                        .expect("スキャンのカラムを射影できる")
+                })
+                .collect();
+            let mut query =
+                StreamingQuery::new(&optimized.plan, projection).expect("ストリーミングを作れる");
+            for batch in projected {
+                query.push(batch).expect("バッチを追加できる");
+            }
+            let actual = query.finish();
+            assert_same(&expected, &actual, &sql);
+            streaming_queries.set(streaming_queries.get() + 1);
+        }
+        Ok(())
+    })?;
+
+    for (name, count) in [
+        ("分割した問い合わせ", &split_queries),
+        ("空バッチを含む分割", &empty_batches),
+        ("ストリーミングの問い合わせ", &streaming_queries),
     ] {
         assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
     }

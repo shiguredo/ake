@@ -4,10 +4,13 @@
 //! NULL の短絡、束縛できない引数を確かめる。期待値は DuckDB 2.0.1 の CLI で
 //! 確認した。
 
+#[path = "helpers/single.rs"]
+mod single;
+
 use ake_sql::batch::Batch;
 use ake_sql::binder::{BindErrorKind, bind};
 use ake_sql::exec_error::ExecErrorKind;
-use ake_sql::executor::{QueryResult, execute};
+use ake_sql::executor::QueryResult;
 use ake_sql::parser::parse;
 use ake_sql::schema::{ColumnDef, TableSchema};
 use ake_sql::types::Type;
@@ -50,7 +53,7 @@ fn input() -> Batch {
 fn run(sql: &str) -> QueryResult {
     let statement = parse(sql).expect("解析できる");
     let plan = bind(&schema(), &statement).expect("束縛できる");
-    execute(&plan, vec![input()]).expect("実行できる")
+    single::execute(&plan, "events", vec![input()], sql).expect("実行できる")
 }
 
 fn select_one(sql: &str) -> (Type, Value) {
@@ -79,7 +82,7 @@ fn bind_error(sql: &str) -> BindErrorKind {
 fn run_error(sql: &str) -> ExecErrorKind {
     let statement = parse(sql).expect("解析できる");
     let plan = bind(&schema(), &statement).expect("束縛できる");
-    execute(&plan, vec![input()])
+    single::execute(&plan, "events", vec![input()], sql)
         .expect_err("実行できない")
         .kind
 }
@@ -331,7 +334,7 @@ fn time_bucket_accepts_varchar_columns_for_timezone() {
     ] {
         let statement = parse(sql).expect("解析できる");
         let plan = bind(&schema, &statement).expect("束縛できる");
-        let result = execute(&plan, vec![input()]).expect("実行できる");
+        let result = single::execute(&plan, "zones", vec![input()], sql).expect("実行できる");
         assert_eq!(result.row_count, 1, "1 行の結果になる: {sql}");
         assert_eq!(
             result.columns[0].data_type,

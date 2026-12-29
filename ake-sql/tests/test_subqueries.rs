@@ -2,12 +2,15 @@
 //!
 //! 派生テーブル、スカラーサブクエリ、IN、EXISTS、入れ子を確かめる。
 
+#[path = "helpers/batch.rs"]
+mod batch;
+
 use std::collections::BTreeMap;
 
 use ake_sql::batch::Batch;
 use ake_sql::binder::{BindErrorKind, bind, bind_catalog};
 use ake_sql::exec_error::ExecErrorKind;
-use ake_sql::executor::{QueryInput, QueryResult, execute, execute_with_tables};
+use ake_sql::executor::QueryResult;
 use ake_sql::parser::parse;
 use ake_sql::schema::{ColumnDef, TableSchema};
 use ake_sql::types::Type;
@@ -106,13 +109,18 @@ fn run(sql: &str) -> QueryResult {
     tables.insert(String::from("events"), vec![events_batch()]);
     tables.insert(String::from("labels"), vec![labels_batch()]);
     tables.insert(String::from("numbers"), vec![numbers_batch()]);
-    execute_with_tables(&plan, QueryInput::new(tables)).expect("実行できる")
+    batch::execute(&plan, tables, sql).expect("実行できる")
 }
 
 fn run_single(sql: &str) -> QueryResult {
     let statement = parse(sql).expect("解析できる");
     let plan = bind(&events_schema(), &statement).expect("束縛できる");
-    execute(&plan, vec![events_batch()]).expect("実行できる")
+    batch::execute(
+        &plan,
+        BTreeMap::from([(String::from("events"), vec![events_batch()])]),
+        sql,
+    )
+    .expect("実行できる")
 }
 
 fn bind_error(sql: &str) -> BindErrorKind {
@@ -179,14 +187,15 @@ fn scalar_subquery_returns_value_or_null() {
 #[test]
 fn scalar_subquery_rejects_multiple_rows_and_columns() {
     // スカラーサブクエリが複数行を返すと実行時エラーになる
-    let statement = parse("SELECT (SELECT id FROM labels) AS x FROM events").expect("解析できる");
+    let sql = "SELECT (SELECT id FROM labels) AS x FROM events";
+    let statement = parse(sql).expect("解析できる");
     let catalog = [events_schema(), labels_schema(), numbers_schema()];
     let plan = bind_catalog(&catalog, &statement).expect("束縛できる");
     let mut tables = BTreeMap::new();
     tables.insert(String::from("events"), vec![events_batch()]);
     tables.insert(String::from("labels"), vec![labels_batch()]);
     tables.insert(String::from("numbers"), vec![numbers_batch()]);
-    let error = execute_with_tables(&plan, QueryInput::new(tables)).expect_err("実行できない");
+    let error = batch::execute(&plan, tables, sql).expect_err("実行できない");
     assert_eq!(
         error.kind,
         ExecErrorKind::Cardinality,

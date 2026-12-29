@@ -2,9 +2,12 @@
 //!
 //! 順位、集計、lag / lead、first_value / last_value、既定のフレーム、QUALIFY を確かめる。
 
+#[path = "helpers/single.rs"]
+mod single;
+
 use ake_sql::batch::Batch;
 use ake_sql::binder::{BindErrorKind, bind_catalog};
-use ake_sql::executor::{QueryInput, QueryResult, execute_with_tables};
+use ake_sql::executor::QueryResult;
 use ake_sql::parser::parse;
 use ake_sql::schema::{ColumnDef, TableSchema};
 use ake_sql::types::Type;
@@ -75,11 +78,7 @@ fn input() -> Batch {
 fn run(sql: &str) -> QueryResult {
     let statement = parse(sql).expect("解析できる");
     let plan = bind_catalog(&[schema()], &statement).expect("束縛できる");
-    execute_with_tables(
-        &plan,
-        QueryInput::single(String::from("events"), vec![input()]),
-    )
-    .expect("実行できる")
+    single::execute(&plan, "events", vec![input()], sql).expect("実行できる")
 }
 
 fn bind_error(sql: &str) -> BindErrorKind {
