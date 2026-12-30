@@ -1,8 +1,8 @@
 # Ake SQL に優先する不足機能を追加する
 
 - Created: 2026-12-30
-- Completed: {YYYY-MM-DD}
-- Branch: feature/add-sql-missing-features
+- Completed: 2026-12-30
+- Branch: develop
 - Polished: {YYYY-MM-DD}
 
 ## 目的
@@ -91,3 +91,12 @@ sora-devtools の SQL コンソールと集計で必要になる、DuckDB 互換
 - `PIVOT` の `IN` を明示する簡易文とテーブル節が、基本、グループ化、複数集計、別名、`NULL` のピボット値、`ORDER BY`、`LIMIT` について DuckDB 差分テストを通る。`IN` なしの自動検出は未対応としてドキュメントに残る
 - `cargo test --workspace`、`cargo clippy`、`cargo fmt` と、関連する JS の型検査、テストが通る
 - `docs/SQL.md` と `skills/ake-js/sql.md` が実装に合わせて更新される
+
+## 解決方法
+
+- `AggregateFunction::StringAgg` と `AggregateState::StringAgg` を追加し、区切り文字の定数検査と `NULL` の扱いを実装した
+- `bind_window` の分位点の拒否を外し、`executor/window.rs` に順位圧縮と Fenwick 木による分位点ウィンドウの専用経路を追加した
+- `BinaryOp::IsDistinctFrom` と `IsNotDistinctFrom` を追加し、NULL 安全な比較を実装した
+- `TableFactor::SingleRow` と `Values`、`LogicalPlan::Values` を追加し、パーサー、束縛、最適化、実行、wasm、JS worker の 0 テーブル経路を対応させた
+- `TableFactor::Pivot` を追加し、`IN` 明示の簡易文とテーブル節を `FILTER` 付きの条件付き集計へ書き換えた
+- DuckDB 差分テスト、wasm のテーブル名と 0 テーブル実行のテスト、JS の SQL E2E を追加し、`cargo test --workspace`、clippy、fmt、`vp check`、`vp run typecheck`、`vp test run`、Playwright の SQL E2E を通した
