@@ -15,6 +15,10 @@ pub enum BinaryOp {
     Gt,
     /// 以上。
     Gte,
+    /// NULL を安全に比較して異なる。
+    IsDistinctFrom,
+    /// NULL を安全に比較して異ならない。
+    IsNotDistinctFrom,
     /// 論理積。
     And,
     /// 論理和。
@@ -40,7 +44,14 @@ impl BinaryOp {
     pub fn is_comparison(self) -> bool {
         matches!(
             self,
-            Self::Eq | Self::NotEq | Self::Lt | Self::Lte | Self::Gt | Self::Gte
+            Self::Eq
+                | Self::NotEq
+                | Self::Lt
+                | Self::Lte
+                | Self::Gt
+                | Self::Gte
+                | Self::IsDistinctFrom
+                | Self::IsNotDistinctFrom
         )
     }
 
@@ -66,6 +77,8 @@ impl BinaryOp {
             Self::Lte => "<=",
             Self::Gt => ">",
             Self::Gte => ">=",
+            Self::IsDistinctFrom => "IS DISTINCT FROM",
+            Self::IsNotDistinctFrom => "IS NOT DISTINCT FROM",
             Self::And => "AND",
             Self::Or => "OR",
             Self::Add => "+",
@@ -115,6 +128,8 @@ mod tests {
             BinaryOp::Lte,
             BinaryOp::Gt,
             BinaryOp::Gte,
+            BinaryOp::IsDistinctFrom,
+            BinaryOp::IsNotDistinctFrom,
         ] {
             assert!(
                 op.is_comparison(),
@@ -152,6 +167,16 @@ mod tests {
         // SQL の表記が正しい
         assert_eq!(BinaryOp::Eq.symbol(), "=", "等号の表記");
         assert_eq!(BinaryOp::NotEq.symbol(), "<>", "不等号の表記");
+        assert_eq!(
+            BinaryOp::IsDistinctFrom.symbol(),
+            "IS DISTINCT FROM",
+            "NULL 安全な比較の表記"
+        );
+        assert_eq!(
+            BinaryOp::IsNotDistinctFrom.symbol(),
+            "IS NOT DISTINCT FROM",
+            "NULL 安全な比較の否定の表記"
+        );
         assert_eq!(BinaryOp::IntDiv.symbol(), "//", "整数除算の表記");
         assert_eq!(BinaryOp::Concat.symbol(), "||", "連結の表記");
         assert_eq!(UnaryOp::Not.symbol(), "NOT", "論理否定の表記");

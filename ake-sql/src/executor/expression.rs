@@ -309,6 +309,9 @@ fn eval_binary(
         | BinaryOp::Lte
         | BinaryOp::Gt
         | BinaryOp::Gte => Ok(eval_comparison(left, right, op)),
+        BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
+            Ok(Value::Boolean(eval_is_distinct_from(left, right, op)))
+        }
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod => {
             if left.is_null() || right.is_null() {
                 Ok(Value::Null)
@@ -331,6 +334,22 @@ fn eval_binary(
             }
         }
         BinaryOp::Concat => eval_concat(left, right),
+    }
+}
+
+/// NULL を含めて 2 つの値が異なるかどうかを判定する。
+fn eval_is_distinct_from(left: &Value, right: &Value, op: BinaryOp) -> bool {
+    let distinct = match (left.is_null(), right.is_null()) {
+        // NULL どうしは異ならない。
+        (true, true) => false,
+        // 片方だけが NULL なら異なる。
+        (true, false) | (false, true) => true,
+        (false, false) => compare_non_null_values(left, right) != Ordering::Equal,
+    };
+    if op == BinaryOp::IsNotDistinctFrom {
+        !distinct
+    } else {
+        distinct
     }
 }
 

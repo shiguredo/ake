@@ -191,8 +191,8 @@ fn quantiles_support_float_and_modifiers() {
 }
 
 #[test]
-fn quantiles_reject_invalid_arguments_and_windows() {
-    // 位置は数値リテラルで -1 から 1、引数は数値型に限る。ウィンドウは未対応
+fn quantiles_reject_invalid_arguments() {
+    // 位置は数値リテラルで -1 から 1、引数は数値型に限る
     for source in [
         "SELECT quantile_cont(x, x) FROM nums",
         "SELECT quantile_cont(x, 1.5) FROM nums",
@@ -209,14 +209,148 @@ fn quantiles_reject_invalid_arguments_and_windows() {
             "不正な分位点の引数を拒否する: {source}"
         );
     }
-    for source in [
-        "SELECT median(x) OVER () FROM nums",
-        "SELECT quantile_cont(x, 0.5) OVER () FROM nums",
-    ] {
-        assert_eq!(
-            bind_error(source),
-            BindErrorKind::Unsupported,
-            "ウィンドウ関数の分位点を拒否する: {source}"
-        );
-    }
+}
+
+#[test]
+fn quantile_windows_compute_frames() {
+    // 移動フレームと既定フレームで分位点を計算する
+    let result = run(
+        "SELECT group_name, x, median(x) OVER (PARTITION BY group_name ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m, quantile_cont(x, 0.5) OVER (PARTITION BY group_name ORDER BY x ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS qc, quantile_disc(x, 0.5) OVER (PARTITION BY group_name ORDER BY x ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS qd FROM nums ORDER BY group_name, x",
+    );
+    assert_eq!(
+        result.columns[2].data_type,
+        Type::Float64,
+        "整数の median は DOUBLE"
+    );
+    assert_eq!(
+        result.columns[4].data_type,
+        Type::Int32,
+        "整数の quantile_disc は引数の型"
+    );
+    assert_column(
+        &result,
+        2,
+        &[
+            Value::Float64(1.0),
+            Value::Float64(1.5),
+            Value::Float64(2.5),
+            Value::Float64(3.5),
+            Value::Float64(10.0),
+            Value::Float64(15.0),
+            Value::Float64(25.0),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+    assert_column(
+        &result,
+        3,
+        &[
+            Value::Float64(1.0),
+            Value::Float64(1.5),
+            Value::Float64(2.0),
+            Value::Float64(3.0),
+            Value::Float64(10.0),
+            Value::Float64(15.0),
+            Value::Float64(20.0),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+    assert_column(
+        &result,
+        4,
+        &[
+            Value::Int32(1),
+            Value::Int32(1),
+            Value::Int32(2),
+            Value::Int32(3),
+            Value::Int32(10),
+            Value::Int32(10),
+            Value::Int32(20),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+
+    // ORDER BY だけの既定フレームは、先頭から現在行までを含む
+    let result = run(
+        "SELECT group_name, x, median(x) OVER (PARTITION BY group_name ORDER BY x) AS m FROM nums ORDER BY group_name, x",
+    );
+    assert_column(
+        &result,
+        2,
+        &[
+            Value::Float64(1.0),
+            Value::Float64(1.5),
+            Value::Float64(2.0),
+            Value::Float64(2.5),
+            Value::Float64(10.0),
+            Value::Float64(15.0),
+            Value::Float64(20.0),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+
+    // ORDER BY のないウィンドウはパーティション全体を対象にする
+    let result = run(
+        "SELECT group_name, quantile_cont(x, 0.5) OVER (PARTITION BY group_name) AS q FROM nums ORDER BY group_name, x",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Float64(2.5),
+            Value::Float64(2.5),
+            Value::Float64(2.5),
+            Value::Float64(2.5),
+            Value::Float64(20.0),
+            Value::Float64(20.0),
+            Value::Float64(20.0),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+}
+
+#[test]
+fn quantile_window_handles_large_partition() {
+    // 大きなパーティションの移動フレームでも Fenwick 木の経路で計算できる
+    let schema = TableSchema {
+        name: String::from("large"),
+        columns: vec![
+            ColumnDef {
+                name: String::from("id"),
+                data_type: Type::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: String::from("x"),
+                data_type: Type::Int32,
+                nullable: true,
+            },
+        ],
+    };
+    let rows: Vec<Vec<Value>> = (0..20_000)
+        .map(|index| vec![Value::Int64(index), Value::Int32(index as i32)])
+        .collect();
+    let batch = Batch::from_rows(rows, &[Type::Int64, Type::Int32]).expect("バッチを作れる");
+    let statement = parse(
+        "SELECT id, median(x) OVER (ORDER BY id ROWS BETWEEN 999 PRECEDING AND CURRENT ROW) AS m FROM large ORDER BY id",
+    )
+    .expect("解析できる");
+    let plan = bind(&schema, &statement).expect("束縛できる");
+    let result = execute(&plan, vec![batch]).expect("実行できる");
+    assert_eq!(result.row_count, 20_000, "行数");
+    assert_eq!(
+        result.columns[1].values[999],
+        Value::Float64(499.5),
+        "1000 行の中央値"
+    );
+    assert_eq!(
+        result.columns[1].values[19_999],
+        Value::Float64(19_499.5),
+        "末尾の 1000 行の中央値"
+    );
 }

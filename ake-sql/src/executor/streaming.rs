@@ -337,7 +337,8 @@ fn is_streamable_chain(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Subquery { input } => is_streamable_chain(input),
         LogicalPlan::Join { .. }
         | LogicalPlan::SetOperation { .. }
-        | LogicalPlan::Unnest { .. } => false,
+        | LogicalPlan::Unnest { .. }
+        | LogicalPlan::Values { .. } => false,
     }
 }
 
@@ -425,7 +426,8 @@ fn build_streaming_stages(
         LogicalPlan::Subquery { input } => build_streaming_stages(input, stages),
         LogicalPlan::Join { .. }
         | LogicalPlan::SetOperation { .. }
-        | LogicalPlan::Unnest { .. } => Err(ExecError::new(
+        | LogicalPlan::Unnest { .. }
+        | LogicalPlan::Values { .. } => Err(ExecError::new(
             ExecErrorKind::Unsupported,
             "streaming execution supports only a single table",
         )),

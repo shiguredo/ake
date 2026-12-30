@@ -544,3 +544,72 @@ fn case_works_with_window_functions() {
         ],
     );
 }
+
+#[test]
+fn is_distinct_from_handles_nulls_and_values() {
+    // NULL を含めて値が異なるかを判定する
+    let result = run("SELECT value IS DISTINCT FROM 10 FROM events ORDER BY id");
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Boolean(false),
+            Value::Boolean(true),
+            Value::Boolean(true),
+            Value::Boolean(true),
+        ],
+    );
+    let result = run("SELECT value IS NOT DISTINCT FROM 10 FROM events ORDER BY id");
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Boolean(true),
+            Value::Boolean(false),
+            Value::Boolean(false),
+            Value::Boolean(false),
+        ],
+    );
+    let result = run("SELECT value IS DISTINCT FROM NULL FROM events ORDER BY id");
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Boolean(true),
+            Value::Boolean(true),
+            Value::Boolean(true),
+            Value::Boolean(false),
+        ],
+    );
+    let result =
+        run("SELECT id, NULL IS DISTINCT FROM NULL AS same FROM events ORDER BY id LIMIT 1");
+    assert_column(&result, 1, &[Value::Boolean(false)]);
+    let result =
+        run("SELECT id, NULL IS NOT DISTINCT FROM NULL AS same FROM events ORDER BY id LIMIT 1");
+    assert_column(&result, 1, &[Value::Boolean(true)]);
+    let result = run("SELECT id, 1 IS DISTINCT FROM 1.0 AS same FROM events ORDER BY id LIMIT 1");
+    assert_column(&result, 1, &[Value::Boolean(false)]);
+
+    // WHERE でも NULL を安全に比較できる
+    let result = run("SELECT id FROM events WHERE value IS DISTINCT FROM 10 ORDER BY id");
+    assert_column(
+        &result,
+        0,
+        &[Value::Int64(2), Value::Int64(3), Value::Int64(4)],
+    );
+}
+
+#[test]
+fn string_agg_rejects_non_constant_or_non_string_separator() {
+    // 区切り文字は VARCHAR の定数式でなければならない
+    assert_eq!(
+        bind_error("SELECT string_agg(kind, kind) FROM events"),
+        BindErrorKind::Type,
+        "定数でない区切り文字を拒否する"
+    );
+    assert_eq!(
+        bind_error("SELECT string_agg(kind, 1) FROM events"),
+        BindErrorKind::Type,
+        "文字列でない区切り文字を拒否する"
+    );
+}

@@ -358,7 +358,9 @@ pub fn binary_operation_types(
         | BinaryOp::Lt
         | BinaryOp::Lte
         | BinaryOp::Gt
-        | BinaryOp::Gte => {
+        | BinaryOp::Gte
+        | BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom => {
             let common = common_type(left, right).ok_or(TypeError::NoCommonType { left, right })?;
             Ok(BinaryTypes {
                 left: common,

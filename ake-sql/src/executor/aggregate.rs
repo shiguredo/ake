@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::cmp::Ordering;
@@ -278,6 +279,18 @@ pub(super) fn aggregate_state(call: &AggregateCall) -> Result<AggregateState, Ex
                 )),
             }
         }
+        AggregateFunction::StringAgg => match argument_types.as_slice() {
+            [Type::Varchar, Type::Varchar | Type::Null] => Ok(AggregateState::StringAgg {
+                result: None,
+                separator: None,
+                separator_is_null: false,
+                separator_initialized: false,
+            }),
+            _ => Err(ExecError::new(
+                ExecErrorKind::Unsupported,
+                "unsupported string_agg argument",
+            )),
+        },
     }?;
     if call.distinct {
         Ok(AggregateState::Distinct {
@@ -378,6 +391,17 @@ pub(super) enum AggregateState {
         method: QuantileMethod,
         /// 結果の型。
         data_type: Type,
+    },
+    /// string_agg。
+    StringAgg {
+        /// 連結した文字列。まだ値がなければ `None`。
+        result: Option<String>,
+        /// 区切り文字。最初の行で確定する。
+        separator: Option<String>,
+        /// 区切り文字が NULL かどうか。
+        separator_is_null: bool,
+        /// 区切り文字を確定したかどうか。
+        separator_initialized: bool,
     },
 }
 
@@ -549,6 +573,69 @@ impl AggregateState {
                     samples.push(value.clone());
                 }
             }
+            Self::StringAgg {
+                result,
+                separator,
+                separator_is_null,
+                separator_initialized,
+            } => {
+                if !*separator_initialized {
+                    *separator_initialized = true;
+                    match values.get(1) {
+                        Some(Value::Varchar(value)) => {
+                            *separator = Some(value.clone());
+                        }
+                        Some(Value::Null) => {
+                            *separator_is_null = true;
+                        }
+                        Some(other) => {
+                            return Err(ExecError::new(
+                                ExecErrorKind::Type,
+                                format!(
+                                    "string_agg separator must be VARCHAR: actual={}",
+                                    other.data_type()
+                                ),
+                            ));
+                        }
+                        None => {
+                            return Err(ExecError::new(
+                                ExecErrorKind::InvalidPlan,
+                                "string_agg separator argument is missing",
+                            ));
+                        }
+                    }
+                }
+                if *separator_is_null {
+                    return Ok(());
+                }
+                let Some(value) = values.first() else {
+                    return Err(ExecError::new(
+                        ExecErrorKind::InvalidPlan,
+                        "string_agg value argument is missing",
+                    ));
+                };
+                if value.is_null() {
+                    return Ok(());
+                }
+                let Value::Varchar(value) = value else {
+                    return Err(ExecError::new(
+                        ExecErrorKind::Type,
+                        format!(
+                            "string_agg value must be VARCHAR: actual={}",
+                            value.data_type()
+                        ),
+                    ));
+                };
+                match result {
+                    Some(current) => {
+                        current.push_str(separator.as_deref().unwrap_or_default());
+                        current.push_str(value);
+                    }
+                    None => {
+                        *result = Some(value.clone());
+                    }
+                }
+            }
             Self::Distinct { inner, seen } => {
                 if values.is_empty() {
                     inner.update(values)?;
@@ -617,6 +704,9 @@ impl AggregateState {
                 method,
                 data_type,
             } => quantile_result(samples, *position, *method, *data_type),
+            Self::StringAgg { result, .. } => {
+                result.clone().map(Value::Varchar).unwrap_or(Value::Null)
+            }
             Self::Distinct { inner, .. } => inner.result(),
         }
     }
@@ -683,7 +773,7 @@ fn quantile_result(
 }
 
 /// 分位点の計算で使う数値へ変換する。
-fn numeric_value_as_f64(value: &Value) -> f64 {
+pub(super) fn numeric_value_as_f64(value: &Value) -> f64 {
     match value {
         Value::Int32(value) => f64::from(*value),
         Value::Int64(value) => *value as f64,

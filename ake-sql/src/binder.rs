@@ -13,9 +13,10 @@ use core::fmt;
 
 use crate::aggregate::AggregateFunction;
 use crate::ast::{
-    AggregateArgument, CurrentTimeKind, Expr, Ident, JoinKind, OrderByAll, OrderByExpr, SelectExpr,
-    SelectStatement, SetOperation, SetOperationKind, Statement, TableFactor, TableRef, WindowFrame,
-    WindowFrameBound, WindowFrameUnits, WindowFunction,
+    AggregateArgument, Alias, CurrentTimeKind, Expr, Ident, JoinKind, OrderByAll, OrderByExpr,
+    PivotAggregate, PivotValue, SelectExpr, SelectStatement, SetOperation, SetOperationKind,
+    Statement, TableFactor, TableRef, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowFunction,
 };
 use crate::cast::{self, TypeError};
 use crate::display::format_expr;
@@ -334,6 +335,24 @@ struct CteBinding {
     plan: LogicalPlan,
     /// CTE の出力カラム。
     columns: Vec<OutputColumn>,
+}
+
+/// PIVOT の集計を束縛した結果。
+struct PivotAggregateInfo {
+    /// 集計関数。
+    function: AggregateFunction,
+    /// 集計の引数。
+    arguments: Vec<BoundExpr>,
+    /// 重複を除くかどうか。
+    distinct: bool,
+    /// 利用者が書いた FILTER。
+    filter: Option<Box<BoundExpr>>,
+    /// 結果型。
+    data_type: Type,
+    /// 出力カラム名の別名。
+    alias: Option<String>,
+    /// 別名がない場合に出力カラム名へ使う集計の表示。
+    display_name: String,
 }
 
 /// 束縛の状態。
@@ -1122,6 +1141,21 @@ impl<'a> Binder<'a> {
                 ))
             }
             TableFactor::Table(table) => self.bind_table_ref(table),
+            TableFactor::SingleRow { .. } => Ok((
+                LogicalPlan::Values {
+                    rows: vec![Vec::new()],
+                    data_types: Vec::new(),
+                },
+                Scope {
+                    columns: Vec::new(),
+                },
+            )),
+            TableFactor::Values {
+                rows,
+                alias,
+                columns,
+                span,
+            } => self.bind_values(rows, alias.as_ref(), columns, *span),
             TableFactor::Subquery { select, alias, .. } => {
                 let inner = self.bind_subquery(select, false)?;
                 let QueryPlan {
@@ -1156,6 +1190,15 @@ impl<'a> Binder<'a> {
                 value_column,
                 span,
             } => self.bind_unpivot(source, on, name_column, value_column, *span),
+            TableFactor::Pivot {
+                source,
+                on,
+                values,
+                aggregates,
+                group_by,
+                alias,
+                span: _,
+            } => self.bind_pivot(source, on, values, aggregates, group_by, alias.as_ref()),
             TableFactor::Unnest { span, .. } => Err(BindError::new(
                 BindErrorKind::Unsupported,
                 *span,
@@ -1388,6 +1431,387 @@ impl<'a> Binder<'a> {
         Ok((plan, Scope { columns }))
     }
 
+    /// PIVOT の対象を束縛する。
+    ///
+    /// ON のカラムと集計で使わないカラム、または明示した GROUP BY で
+    /// グループ化し、ON の値ごとに FILTER 付きの集計を作る。IN を明示した
+    /// 値だけを列にする。
+    fn bind_pivot(
+        &mut self,
+        source: &'a TableFactor,
+        on: &'a Ident,
+        values: &'a [PivotValue],
+        aggregates: &'a [PivotAggregate],
+        group_by: &'a [Expr],
+        alias: Option<&'a Alias>,
+    ) -> Result<(LogicalPlan, Scope), BindError> {
+        let (source_plan, source_scope) = self.bind_table_factor(source)?;
+        let on_index = match resolve_in_scope(&source_scope, None, on, on.span)? {
+            ColumnResolution::Found(index) => index,
+            ColumnResolution::NotFound => {
+                return Err(BindError::new(
+                    BindErrorKind::UnknownColumn,
+                    on.span,
+                    format!("PIVOT column not found: {}", on.value),
+                ));
+            }
+            ColumnResolution::QualifierNotFound => {
+                return Err(BindError::new(
+                    BindErrorKind::UnknownTable,
+                    on.span,
+                    format!("unknown table or alias: {}", on.value),
+                ));
+            }
+        };
+        let on_type = source_scope.columns[on_index].data_type;
+
+        // IN の値はカラムを参照しない定数式として束縛し、ON のカラムの型へそろえる。
+        let saved_scope = core::mem::take(&mut self.scope);
+        let saved_outer_scopes = core::mem::take(&mut self.outer_scopes);
+        let saved_aggregates = core::mem::take(&mut self.aggregates);
+        let saved_windows = core::mem::take(&mut self.windows);
+        let mut bound_values = Vec::with_capacity(values.len());
+        let mut bind_result: Result<(), BindError> = Ok(());
+        for value in values {
+            match self.bind_expr(&value.expr, FILTER_CONTEXT) {
+                Ok(bound) => match cast_explicit_to(bound, on_type, value.span) {
+                    Ok(bound) => {
+                        let name = value
+                            .alias
+                            .as_ref()
+                            .map(|alias| alias.value.clone())
+                            .unwrap_or_else(|| pivot_value_name(&value.expr));
+                        bound_values.push((bound, name));
+                    }
+                    Err(error) => {
+                        bind_result = Err(error);
+                        break;
+                    }
+                },
+                Err(error) => {
+                    bind_result = Err(error);
+                    break;
+                }
+            }
+        }
+        self.scope = saved_scope;
+        self.outer_scopes = saved_outer_scopes;
+        self.aggregates = saved_aggregates;
+        self.windows = saved_windows;
+        bind_result?;
+
+        // 集計は元のテーブルのスコープで束縛し、あとで値ごとの FILTER を足す。
+        let saved_scope = core::mem::replace(&mut self.scope, source_scope.clone());
+        let saved_outer_scopes = core::mem::take(&mut self.outer_scopes);
+        let saved_aggregates = core::mem::take(&mut self.aggregates);
+        let saved_windows = core::mem::take(&mut self.windows);
+        let mut aggregate_infos = Vec::with_capacity(aggregates.len());
+        let mut bind_result: Result<(), BindError> = Ok(());
+        for aggregate in aggregates {
+            match self.bind_expr(&aggregate.expr, HAVING_CONTEXT) {
+                Ok(BoundExpr::Aggregate {
+                    function,
+                    arguments,
+                    distinct,
+                    filter,
+                    data_type,
+                    ..
+                }) => {
+                    aggregate_infos.push(PivotAggregateInfo {
+                        function,
+                        arguments,
+                        distinct,
+                        filter,
+                        data_type,
+                        alias: aggregate.alias.as_ref().map(|alias| alias.value.clone()),
+                        display_name: format_expr(&aggregate.expr, &source_scope.table_schema()),
+                    });
+                }
+                Ok(_) => {
+                    bind_result = Err(BindError::new(
+                        BindErrorKind::Type,
+                        aggregate.expr.span(),
+                        "PIVOT USING requires an aggregate expression",
+                    ));
+                    break;
+                }
+                Err(error) => {
+                    bind_result = Err(error);
+                    break;
+                }
+            }
+        }
+        self.scope = saved_scope;
+        self.outer_scopes = saved_outer_scopes;
+        self.aggregates = saved_aggregates;
+        self.windows = saved_windows;
+        bind_result?;
+
+        let (group_exprs, group_names) = if group_by.is_empty() {
+            // ON のカラムと集計の引数で使わないカラムをグループキーにする。
+            let mut excluded = vec![false; source_scope.columns.len()];
+            excluded[on_index] = true;
+            for info in &aggregate_infos {
+                for argument in &info.arguments {
+                    let mut columns = Vec::new();
+                    collect_bound_columns(argument, &mut columns);
+                    for index in columns {
+                        if let Some(slot) = excluded.get_mut(index) {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+            let mut exprs = Vec::new();
+            let mut names = Vec::new();
+            for (index, column) in source_scope.columns.iter().enumerate() {
+                if excluded[index] {
+                    continue;
+                }
+                exprs.push(BoundExpr::Column {
+                    index,
+                    data_type: column.data_type,
+                });
+                names.push(column.name.clone());
+            }
+            (exprs, names)
+        } else {
+            let saved_scope = core::mem::replace(&mut self.scope, source_scope.clone());
+            let saved_outer_scopes = core::mem::take(&mut self.outer_scopes);
+            let saved_aggregates = core::mem::take(&mut self.aggregates);
+            let saved_windows = core::mem::take(&mut self.windows);
+            let mut exprs = Vec::new();
+            let mut names = Vec::new();
+            let mut bind_result: Result<(), BindError> = Ok(());
+            for expr in group_by {
+                match self.bind_expr(expr, FILTER_CONTEXT) {
+                    Ok(bound) => {
+                        let name = match &bound {
+                            BoundExpr::Column { index, .. } => {
+                                source_scope.columns[*index].name.clone()
+                            }
+                            _ => format_expr(expr, &source_scope.table_schema()),
+                        };
+                        exprs.push(bound);
+                        names.push(name);
+                    }
+                    Err(error) => {
+                        bind_result = Err(error);
+                        break;
+                    }
+                }
+            }
+            self.scope = saved_scope;
+            self.outer_scopes = saved_outer_scopes;
+            self.aggregates = saved_aggregates;
+            self.windows = saved_windows;
+            bind_result?;
+            (exprs, names)
+        };
+
+        let qualifier = alias.map(|alias| alias.value.clone()).unwrap_or_default();
+        let mut existing_names = Vec::new();
+        let mut output_group_names = Vec::new();
+        for name in &group_names {
+            output_group_names.push(unique_column_name(name, &mut existing_names));
+        }
+        let mut aggregate_calls = Vec::new();
+        let mut pivot_columns = Vec::new();
+        for (value, value_name) in &bound_values {
+            for info in &aggregate_infos {
+                let pivot_filter = BoundExpr::Binary {
+                    op: BinaryOp::IsNotDistinctFrom,
+                    left: Box::new(BoundExpr::Column {
+                        index: on_index,
+                        data_type: on_type,
+                    }),
+                    right: Box::new(value.clone()),
+                    result: Type::Boolean,
+                };
+                let filter = match &info.filter {
+                    Some(filter) => BoundExpr::Binary {
+                        op: BinaryOp::And,
+                        left: filter.clone(),
+                        right: Box::new(pivot_filter),
+                        result: Type::Boolean,
+                    },
+                    None => pivot_filter,
+                };
+                aggregate_calls.push(AggregateCall {
+                    function: info.function,
+                    arguments: info.arguments.clone(),
+                    distinct: info.distinct,
+                    filter: Some(Box::new(filter)),
+                    data_type: info.data_type,
+                });
+                let suffix = if let Some(alias) = &info.alias {
+                    Some(alias.clone())
+                } else if aggregate_infos.len() == 1 {
+                    None
+                } else {
+                    Some(info.display_name.clone())
+                };
+                let base = match suffix {
+                    Some(suffix) => format!("{value_name}_{suffix}"),
+                    None => value_name.clone(),
+                };
+                let name = unique_column_name(&base, &mut existing_names);
+                pivot_columns.push((name, info.data_type));
+            }
+        }
+        let mut columns = Vec::with_capacity(output_group_names.len() + pivot_columns.len());
+        for (name, expr) in output_group_names.iter().zip(&group_exprs) {
+            columns.push(ScopeColumn {
+                qualifier: qualifier.clone(),
+                name: name.clone(),
+                data_type: expr.data_type(),
+                nullable: true,
+            });
+        }
+        for (name, data_type) in pivot_columns {
+            columns.push(ScopeColumn {
+                qualifier: qualifier.clone(),
+                name,
+                data_type,
+                nullable: true,
+            });
+        }
+        let plan = LogicalPlan::Aggregate {
+            input: Box::new(source_plan),
+            group_by: group_exprs,
+            aggregates: aggregate_calls,
+        };
+        Ok((plan, Scope { columns }))
+    }
+
+    /// VALUES の行を束縛し、Values プランとスコープを作る。
+    fn bind_values(
+        &mut self,
+        rows: &'a [Vec<Expr>],
+        alias: Option<&'a Alias>,
+        columns: &'a [Ident],
+        span: Span,
+    ) -> Result<(LogicalPlan, Scope), BindError> {
+        let Some(first_row) = rows.first() else {
+            return Err(BindError::new(
+                BindErrorKind::Unsupported,
+                span,
+                "VALUES requires at least one row",
+            ));
+        };
+        let column_count = first_row.len();
+        if column_count == 0 {
+            return Err(BindError::new(
+                BindErrorKind::Unsupported,
+                span,
+                "VALUES requires at least one column",
+            ));
+        }
+        if !columns.is_empty() && columns.len() != column_count {
+            return Err(BindError::new(
+                BindErrorKind::Type,
+                span,
+                format!(
+                    "VALUES column alias count mismatch: aliases={}, columns={column_count}",
+                    columns.len()
+                ),
+            ));
+        }
+        // VALUES の式は外側のカラムを参照できない。集計とウィンドウも書けない。
+        let saved_scope = core::mem::take(&mut self.scope);
+        let saved_outer_scopes = core::mem::take(&mut self.outer_scopes);
+        let saved_aggregates = core::mem::take(&mut self.aggregates);
+        let saved_windows = core::mem::take(&mut self.windows);
+        let mut bound_rows = Vec::with_capacity(rows.len());
+        let mut bind_result: Result<(), BindError> = Ok(());
+        for row in rows {
+            if row.len() != column_count {
+                bind_result = Err(BindError::new(
+                    BindErrorKind::Type,
+                    row.first().map(Expr::span).unwrap_or(span),
+                    format!(
+                        "VALUES row column count mismatch: expected={column_count}, actual={}",
+                        row.len()
+                    ),
+                ));
+                break;
+            }
+            let mut bound_row = Vec::with_capacity(row.len());
+            for expr in row {
+                match self.bind_expr(expr, FILTER_CONTEXT) {
+                    Ok(bound) => bound_row.push(bound),
+                    Err(error) => {
+                        bind_result = Err(error);
+                        break;
+                    }
+                }
+            }
+            if bind_result.is_err() {
+                break;
+            }
+            bound_rows.push(bound_row);
+        }
+        self.scope = saved_scope;
+        self.outer_scopes = saved_outer_scopes;
+        self.aggregates = saved_aggregates;
+        self.windows = saved_windows;
+        bind_result?;
+
+        let mut data_types = Vec::with_capacity(column_count);
+        for column_index in 0..column_count {
+            let mut common = bound_rows[0][column_index].data_type();
+            for row in bound_rows.iter().skip(1) {
+                let data_type = row[column_index].data_type();
+                let Some(next) = cast::common_type(common, data_type) else {
+                    return Err(BindError::new(
+                        BindErrorKind::Type,
+                        span,
+                        format!(
+                            "VALUES columns have no common type: left={common}, right={data_type}"
+                        ),
+                    ));
+                };
+                common = next;
+            }
+            data_types.push(common);
+        }
+        let mut casted_rows = Vec::with_capacity(bound_rows.len());
+        for row in bound_rows {
+            let mut casted_row = Vec::with_capacity(row.len());
+            for (expr, data_type) in row.into_iter().zip(&data_types) {
+                casted_row.push(cast_explicit_to(expr, *data_type, span)?);
+            }
+            casted_rows.push(casted_row);
+        }
+        let qualifier = alias.map(|alias| alias.value.clone()).unwrap_or_default();
+        let names: Vec<String> = if columns.is_empty() {
+            (0..column_count)
+                .map(|index| format!("col{index}"))
+                .collect()
+        } else {
+            columns.iter().map(|column| column.value.clone()).collect()
+        };
+        let scope_columns = names
+            .iter()
+            .zip(&data_types)
+            .map(|(name, data_type)| ScopeColumn {
+                qualifier: qualifier.clone(),
+                name: name.clone(),
+                data_type: *data_type,
+                nullable: true,
+            })
+            .collect();
+        Ok((
+            LogicalPlan::Values {
+                rows: casted_rows,
+                data_types,
+            },
+            Scope {
+                columns: scope_columns,
+            },
+        ))
+    }
+
     /// 名前から CTE を探す。
     fn find_cte(&self, name: &str) -> Option<CteBinding> {
         self.ctes
@@ -1461,7 +1885,16 @@ impl<'a> Binder<'a> {
         let mut items = Vec::new();
         for item in &select.select_list {
             match &item.expr {
-                SelectExpr::Wildcard => self.expand_wildcard(None, item.span, &mut items)?,
+                SelectExpr::Wildcard => {
+                    if matches!(select.from, TableFactor::SingleRow { .. }) {
+                        return Err(BindError::new(
+                            BindErrorKind::Unsupported,
+                            item.span,
+                            "wildcard requires a FROM clause",
+                        ));
+                    }
+                    self.expand_wildcard(None, item.span, &mut items)?;
+                }
                 SelectExpr::QualifiedWildcard(qualifier) => {
                     self.expand_wildcard(Some(&qualifier.value), item.span, &mut items)?;
                 }
@@ -2053,7 +2486,7 @@ impl<'a> Binder<'a> {
                 let data_type = function
                     .return_type(&argument_types)
                     .map_err(|error| BindError::from_type(error, *span))?;
-                normalize_quantile_arguments(*function, &mut arguments, *span)?;
+                normalize_aggregate_arguments(*function, &mut arguments, *span)?;
                 if *distinct && arguments.is_empty() {
                     return Err(BindError::new(
                         BindErrorKind::Aggregate,
@@ -2461,19 +2894,7 @@ impl<'a> Binder<'a> {
                 let data_type = aggregate
                     .return_type(&argument_types)
                     .map_err(|error| BindError::from_type(error, span))?;
-                if matches!(
-                    aggregate,
-                    AggregateFunction::Median
-                        | AggregateFunction::QuantileCont
-                        | AggregateFunction::QuantileDisc
-                ) {
-                    return Err(BindError::new(
-                        BindErrorKind::Unsupported,
-                        span,
-                        "quantile aggregates are not supported as window functions",
-                    ));
-                }
-                normalize_quantile_arguments(aggregate, &mut bound_arguments, span)?;
+                normalize_aggregate_arguments(aggregate, &mut bound_arguments, span)?;
                 (bound_arguments, data_type, None)
             }
             WindowFunction::Lag | WindowFunction::Lead => {
@@ -3135,6 +3556,94 @@ fn unique_column_name(base: &str, existing: &mut Vec<String>) -> String {
     name
 }
 
+/// PIVOT の値から出力カラム名を作る。
+///
+/// 文字列リテラルは引用符を外した値そのものを名前にする。それ以外は
+/// 式の表示を名前にする。
+fn pivot_value_name(expr: &Expr) -> String {
+    if let Expr::Literal {
+        literal: Literal::String(value),
+        ..
+    } = expr
+    {
+        return value.clone();
+    }
+    format_expr(
+        expr,
+        &TableSchema {
+            name: String::new(),
+            columns: Vec::new(),
+        },
+    )
+}
+
+/// 式が参照するカラムの位置を集める。
+fn collect_bound_columns(expr: &BoundExpr, columns: &mut Vec<usize>) {
+    match expr {
+        BoundExpr::Column { index, .. } => columns.push(*index),
+        BoundExpr::OuterColumn { .. } | BoundExpr::Literal { .. } | BoundExpr::Window { .. } => {}
+        BoundExpr::List { elements, .. } => {
+            for element in elements {
+                collect_bound_columns(element, columns);
+            }
+        }
+        BoundExpr::Cast { expr, .. }
+        | BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. } => collect_bound_columns(expr, columns),
+        BoundExpr::Binary { left, right, .. } => {
+            collect_bound_columns(left, columns);
+            collect_bound_columns(right, columns);
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            collect_bound_columns(expr, columns);
+            for item in list {
+                collect_bound_columns(item, columns);
+            }
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => {
+            collect_bound_columns(expr, columns);
+            collect_bound_columns(low, columns);
+            collect_bound_columns(high, columns);
+        }
+        BoundExpr::Aggregate {
+            arguments, filter, ..
+        } => {
+            for argument in arguments {
+                collect_bound_columns(argument, columns);
+            }
+            if let Some(filter) = filter {
+                collect_bound_columns(filter, columns);
+            }
+        }
+        BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } => {}
+        BoundExpr::InSubquery { expr, .. } => collect_bound_columns(expr, columns),
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            for (condition, result) in branches {
+                collect_bound_columns(condition, columns);
+                collect_bound_columns(result, columns);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_bound_columns(else_expr, columns);
+            }
+        }
+        BoundExpr::Coalesce { arguments, .. } | BoundExpr::Function { arguments, .. } => {
+            for argument in arguments {
+                collect_bound_columns(argument, columns);
+            }
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            collect_bound_columns(expr, columns);
+            collect_bound_columns(pattern, columns);
+        }
+    }
+}
+
 /// 式がカラムを参照するかどうかを返す。
 ///
 /// `include_aggregates` が false の場合は集計関数の中をたどらない。集計の外に
@@ -3493,43 +4002,66 @@ fn bound_string_constant(expr: &BoundExpr) -> Option<Option<&str>> {
     }
 }
 
-/// スカラー関数の引数に、束縛時に確かめられる条件があれば検査する。
-/// 分位点の位置を検査し、`Float64` のリテラルへ正規化する。
+/// 集計関数の引数に、束縛時に確かめられる条件があれば検査する。
 ///
-/// 位置は数値のリテラルで、-1 から 1 の範囲でなければならない。負の位置は
-/// DuckDB と同じく残したまま渡し、実行時に読み替える。
-fn normalize_quantile_arguments(
+/// 分位点の位置は数値のリテラルで、-1 から 1 の範囲でなければならない。負の位置は
+/// DuckDB と同じく残したまま渡し、実行時に読み替える。`string_agg` は区切り文字が
+/// 定数式であることを確かめ、第 1 引数を `VARCHAR` へ明示的に変換する。
+fn normalize_aggregate_arguments(
     function: AggregateFunction,
     arguments: &mut [BoundExpr],
     span: Span,
 ) -> Result<(), BindError> {
-    if !matches!(
-        function,
-        AggregateFunction::QuantileCont | AggregateFunction::QuantileDisc
-    ) {
-        return Ok(());
+    match function {
+        AggregateFunction::QuantileCont | AggregateFunction::QuantileDisc => {
+            let Some(position_expr) = arguments.get_mut(1) else {
+                return Ok(());
+            };
+            let Some(position) = quantile_position_literal(position_expr) else {
+                return Err(BindError::new(
+                    BindErrorKind::Type,
+                    span,
+                    "quantile position must be a numeric literal",
+                ));
+            };
+            if !(-1.0..=1.0).contains(&position) {
+                return Err(BindError::new(
+                    BindErrorKind::Type,
+                    span,
+                    "quantile position must be between -1 and 1",
+                ));
+            }
+            *position_expr = BoundExpr::Literal {
+                value: Value::Float64(position),
+            };
+            Ok(())
+        }
+        AggregateFunction::StringAgg => {
+            let Some(separator) = arguments.get(1) else {
+                return Ok(());
+            };
+            if !matches!(separator.data_type(), Type::Varchar | Type::Null) {
+                return Err(BindError::new(
+                    BindErrorKind::Type,
+                    span,
+                    "string_agg separator must be VARCHAR",
+                ));
+            }
+            if !expr_is_constant(separator) {
+                return Err(BindError::new(
+                    BindErrorKind::Type,
+                    span,
+                    "string_agg separator must be a constant expression",
+                ));
+            }
+            // DuckDB と同じく、第 1 引数は VARCHAR へ変換してから連結する。
+            let value =
+                core::mem::replace(&mut arguments[0], BoundExpr::Literal { value: Value::Null });
+            arguments[0] = cast_explicit_to(value, Type::Varchar, span)?;
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    let Some(position_expr) = arguments.get_mut(1) else {
-        return Ok(());
-    };
-    let Some(position) = quantile_position_literal(position_expr) else {
-        return Err(BindError::new(
-            BindErrorKind::Type,
-            span,
-            "quantile position must be a numeric literal",
-        ));
-    };
-    if !(-1.0..=1.0).contains(&position) {
-        return Err(BindError::new(
-            BindErrorKind::Type,
-            span,
-            "quantile position must be between -1 and 1",
-        ));
-    }
-    *position_expr = BoundExpr::Literal {
-        value: Value::Float64(position),
-    };
-    Ok(())
 }
 
 /// 分位点の位置として使える数値リテラルを返す。
@@ -3763,6 +4295,26 @@ fn cast_to(expr: BoundExpr, target: Type, span: Span) -> Result<BoundExpr, BindE
         return Ok(expr);
     }
     if !cast::implicit_cast(from, target) {
+        return Err(BindError::new(
+            BindErrorKind::Type,
+            span,
+            format!("cannot cast {from} to {target}"),
+        ));
+    }
+    Ok(BoundExpr::Cast {
+        expr: Box::new(expr),
+        to: target,
+        try_cast: false,
+    })
+}
+
+/// 式を対象の型へ明示的に変換する。
+fn cast_explicit_to(expr: BoundExpr, target: Type, span: Span) -> Result<BoundExpr, BindError> {
+    let from = expr.data_type();
+    if from == target {
+        return Ok(expr);
+    }
+    if !cast::explicit_cast(from, target) {
         return Err(BindError::new(
             BindErrorKind::Type,
             span,

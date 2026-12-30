@@ -697,6 +697,7 @@ fn scan_columns(plan: &LogicalPlan) -> Option<&[usize]> {
         LogicalPlan::Join { .. } | LogicalPlan::SetOperation { .. } => None,
         LogicalPlan::Subquery { input } => scan_columns(input),
         LogicalPlan::Window { input, .. } => scan_columns(input),
+        LogicalPlan::Values { .. } => None,
     }
 }
 

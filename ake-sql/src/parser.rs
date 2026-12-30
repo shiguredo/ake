@@ -14,9 +14,9 @@ use core::fmt;
 use crate::aggregate::AggregateFunction;
 use crate::ast::{
     AggregateArgument, Alias, Cte, CurrentTimeKind, Expr, Ident, Join, JoinKind, OrderByAll,
-    OrderByExpr, SelectExpr, SelectItem, SelectStatement, SetOperation, SetOperationKind,
-    Statement, TableFactor, TableRef, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowFunction,
+    OrderByExpr, PivotAggregate, PivotValue, SelectExpr, SelectItem, SelectStatement, SetOperation,
+    SetOperationKind, Statement, TableFactor, TableRef, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowFunction,
 };
 use crate::function::{DateComponent, ScalarFunction};
 use crate::interval::IntervalUnit;
@@ -683,7 +683,7 @@ impl<'src> Parser<'src> {
         if self.at_end() {
             return self.syntax(self.current_span(), "empty query");
         }
-        if self.at_keyword("SELECT") {
+        if self.at_keyword("SELECT") || self.at_keyword("VALUES") {
             return self.parse_select_statement();
         }
         if self.at_keyword("WITH") {
@@ -691,6 +691,9 @@ impl<'src> Parser<'src> {
         }
         if self.at_keyword("UNPIVOT") {
             return self.parse_unpivot_statement();
+        }
+        if self.at_keyword("PIVOT") {
+            return self.parse_pivot_statement();
         }
         if self.at_any_keyword(&[
             "WITH",
@@ -824,6 +827,258 @@ impl<'src> Parser<'src> {
         Ok(columns)
     }
 
+    /// 簡易 PIVOT 文を解析する。
+    ///
+    /// `PIVOT dataset ON column IN (value, ...) USING aggregate, ... [GROUP BY ...]
+    /// [ORDER BY ...] [LIMIT ...] [OFFSET ...]` を、PIVOT のテーブル参照を持つ
+    /// SELECT 文に変換する。IN を明示しない自動列検出は未対応とする。
+    fn parse_pivot_statement(&mut self) -> Result<Statement, ParseError> {
+        let start = self.expect_keyword("PIVOT")?;
+        let source = self.parse_table_factor()?;
+        self.expect_keyword("ON")?;
+        let on = self.parse_ident_with(allow_column_name)?;
+        if self.at_kind(TokenKind::Comma) {
+            return self.unsupported_current("PIVOT with multiple ON columns");
+        }
+        if !self.at_keyword("IN") {
+            return self.unsupported_current("PIVOT without IN");
+        }
+        self.expect_keyword("IN")?;
+        let values = self.parse_pivot_values()?;
+        self.expect_keyword("USING")?;
+        let aggregates = self.parse_pivot_aggregates()?;
+        let group_by = if self.at_keyword("GROUP") {
+            self.advance();
+            self.expect_keyword("BY")?;
+            self.parse_group_by_list()?
+        } else {
+            Vec::new()
+        };
+        let from_end = self.last_end;
+        let (order_by, order_by_all) = self.parse_order_by_clause()?;
+        let (limit, offset) = self.parse_limit_offset()?;
+        let span = Span::new(start.start(), self.last_end);
+        let from = TableFactor::Pivot {
+            source: Box::new(source),
+            on,
+            values,
+            aggregates,
+            group_by,
+            alias: None,
+            span: Span::new(start.start(), from_end),
+        };
+        let select = SelectStatement {
+            distinct: false,
+            distinct_on: Vec::new(),
+            select_list: vec![SelectItem {
+                expr: SelectExpr::Wildcard,
+                alias: None,
+                span: start,
+            }],
+            from,
+            joins: Vec::new(),
+            ctes: Vec::new(),
+            set_operations: Vec::new(),
+            where_clause: None,
+            group_by: Vec::new(),
+            group_by_all: false,
+            having: None,
+            qualify: None,
+            order_by,
+            order_by_all,
+            limit,
+            offset,
+            span,
+        };
+        Ok(Statement::Select(select))
+    }
+
+    /// PIVOT の値の一覧を解析する。
+    fn parse_pivot_values(&mut self) -> Result<Vec<PivotValue>, ParseError> {
+        self.expect_kind(TokenKind::LParen, "(")?;
+        if self.at_kind(TokenKind::RParen) {
+            return self.syntax(self.current_span(), "empty PIVOT value list");
+        }
+        let mut values = Vec::new();
+        loop {
+            let expr = self.parse_expr()?;
+            let alias = if self.eat_keyword("AS").is_some() {
+                Some(self.parse_alias_after_as()?)
+            } else {
+                None
+            };
+            let span = Span::new(
+                expr.span().start(),
+                alias
+                    .as_ref()
+                    .map(|alias| alias.span.end())
+                    .unwrap_or(expr.span().end()),
+            );
+            values.push(PivotValue { expr, alias, span });
+            if self.eat_kind(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect_kind(TokenKind::RParen, ")")?;
+        Ok(values)
+    }
+
+    /// PIVOT の集計の一覧を解析する。
+    fn parse_pivot_aggregates(&mut self) -> Result<Vec<PivotAggregate>, ParseError> {
+        let mut aggregates = Vec::new();
+        loop {
+            let expr = self.parse_expr()?;
+            let alias = if self.eat_keyword("AS").is_some() {
+                Some(self.parse_alias_after_as()?)
+            } else {
+                None
+            };
+            let span = Span::new(
+                expr.span().start(),
+                alias
+                    .as_ref()
+                    .map(|alias| alias.span.end())
+                    .unwrap_or(expr.span().end()),
+            );
+            aggregates.push(PivotAggregate { expr, alias, span });
+            if self.eat_kind(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        Ok(aggregates)
+    }
+
+    /// FROM のテーブル参照を、PIVOT のテーブル節も含めて解析する。
+    fn parse_table_factor_with_pivot(&mut self) -> Result<TableFactor, ParseError> {
+        let mut factor = self.parse_table_factor()?;
+        while self.at_keyword("PIVOT") {
+            factor = self.parse_pivot_table_factor(factor)?;
+        }
+        Ok(factor)
+    }
+
+    /// FROM のテーブル参照に続く PIVOT のテーブル節を解析する。
+    fn parse_pivot_table_factor(&mut self, source: TableFactor) -> Result<TableFactor, ParseError> {
+        let start = self.current_span().start();
+        self.expect_keyword("PIVOT")?;
+        self.expect_kind(TokenKind::LParen, "(")?;
+        let aggregates = self.parse_pivot_aggregates()?;
+        self.expect_keyword("FOR")?;
+        let on = self.parse_ident_with(allow_column_name)?;
+        if self.at_kind(TokenKind::Comma) {
+            return self.unsupported_current("PIVOT with multiple FOR columns");
+        }
+        self.expect_keyword("IN")?;
+        let values = self.parse_pivot_values()?;
+        let _close = self.expect_kind(TokenKind::RParen, ")")?;
+        let alias = self.parse_table_alias()?;
+        let span = Span::new(start, self.last_end);
+        Ok(TableFactor::Pivot {
+            source: Box::new(source),
+            on,
+            values,
+            aggregates,
+            group_by: Vec::new(),
+            alias,
+            span,
+        })
+    }
+
+    /// トップレベルの VALUES を SELECT 文として解析する。
+    ///
+    /// 選択リストをワイルドカードにした SELECT に変換し、ORDER BY や LIMIT と
+    /// 集合演算を既存の SELECT の処理へ乗せる。
+    fn parse_values_core(&mut self) -> Result<SelectStatement, ParseError> {
+        let start = self.current_span().start();
+        let rows = self.parse_values_rows()?;
+        let span = Span::new(start, self.last_end);
+        Ok(SelectStatement {
+            distinct: false,
+            distinct_on: Vec::new(),
+            select_list: vec![SelectItem {
+                expr: SelectExpr::Wildcard,
+                alias: None,
+                span,
+            }],
+            from: TableFactor::Values {
+                rows,
+                alias: None,
+                columns: Vec::new(),
+                span,
+            },
+            joins: Vec::new(),
+            ctes: Vec::new(),
+            set_operations: Vec::new(),
+            where_clause: None,
+            group_by: Vec::new(),
+            group_by_all: false,
+            having: None,
+            qualify: None,
+            order_by: Vec::new(),
+            order_by_all: None,
+            limit: None,
+            offset: None,
+            span,
+        })
+    }
+
+    /// VALUES の行を解析する。
+    ///
+    /// 呼び出し側は、先頭の VALUES がまだ残っている状態で呼ぶ。
+    fn parse_values_rows(&mut self) -> Result<Vec<Vec<Expr>>, ParseError> {
+        self.expect_keyword("VALUES")?;
+        let mut rows = Vec::new();
+        loop {
+            self.expect_kind(TokenKind::LParen, "(")?;
+            if self.at_kind(TokenKind::RParen) {
+                return self.syntax(self.current_span(), "empty VALUES row");
+            }
+            let mut row = Vec::new();
+            loop {
+                row.push(self.parse_expr()?);
+                if self.eat_kind(TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            self.expect_kind(TokenKind::RParen, ")")?;
+            rows.push(row);
+            if self.eat_kind(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// VALUES のテーブル別名とカラム別名を解析する。
+    fn parse_values_alias(&mut self) -> Result<(Option<Alias>, Vec<Ident>), ParseError> {
+        let alias = if self.eat_keyword("AS").is_some() {
+            Some(self.parse_alias_after_as()?)
+        } else if self.at_table_name_token() && !self.at_bare_table_alias_blocker() {
+            let ident = self.parse_ident_with(allow_table_name)?;
+            Some(Alias {
+                value: ident.value,
+                span: ident.span,
+            })
+        } else {
+            None
+        };
+        let mut columns = Vec::new();
+        if self.at_kind(TokenKind::LParen) {
+            self.advance();
+            if self.at_kind(TokenKind::RParen) {
+                return self.syntax(self.current_span(), "empty VALUES column alias list");
+            }
+            loop {
+                columns.push(self.parse_ident_with(allow_column_name)?);
+                if self.eat_kind(TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            self.expect_kind(TokenKind::RParen, ")")?;
+        }
+        Ok((alias, columns))
+    }
+
     /// WITH 句付きの SELECT 文を解析する。
     fn parse_with_statement(&mut self) -> Result<Statement, ParseError> {
         let start = self.expect_keyword("WITH")?;
@@ -940,6 +1195,9 @@ impl<'src> Parser<'src> {
     ///
     /// 集合演算と ORDER BY と LIMIT は含めない。
     fn parse_select_core(&mut self) -> Result<SelectStatement, ParseError> {
+        if self.at_keyword("VALUES") {
+            return self.parse_values_core();
+        }
         let select_span = self.expect_keyword("SELECT")?;
         let start = select_span.start();
         let mut distinct = false;
@@ -968,12 +1226,19 @@ impl<'src> Parser<'src> {
             }
         }
         let select_list = self.parse_select_list()?;
-        if !self.at_keyword("FROM") {
-            return self.unsupported_current("SELECT without FROM");
-        }
-        self.advance();
-        let from = self.parse_table_factor()?;
-        let joins = self.parse_joins()?;
+        let (from, joins) = if self.at_keyword("FROM") {
+            self.advance();
+            let from = self.parse_table_factor_with_pivot()?;
+            let joins = self.parse_joins()?;
+            (from, joins)
+        } else {
+            (
+                TableFactor::SingleRow {
+                    span: Span::new(start, self.last_end),
+                },
+                Vec::new(),
+            )
+        };
         let where_clause = if self.eat_keyword("WHERE").is_some() {
             Some(self.parse_expr()?)
         } else {
@@ -1122,6 +1387,18 @@ impl<'src> Parser<'src> {
     fn parse_table_factor(&mut self) -> Result<TableFactor, ParseError> {
         if self.at_kind(TokenKind::LParen) {
             let start = self.expect_kind(TokenKind::LParen, "(")?;
+            if self.at_keyword("VALUES") {
+                let rows = self.parse_values_rows()?;
+                let _close = self.expect_kind(TokenKind::RParen, ")")?;
+                let (alias, columns) = self.parse_values_alias()?;
+                let span = Span::new(start.start(), self.last_end);
+                return Ok(TableFactor::Values {
+                    rows,
+                    alias,
+                    columns,
+                    span,
+                });
+            }
             if !self.at_keyword("SELECT") {
                 return self.unsupported_current("parenthesized table reference");
             }
@@ -1252,7 +1529,7 @@ impl<'src> Parser<'src> {
             if self.at_kind(TokenKind::Comma) {
                 let start = self.current_span().start();
                 self.advance();
-                let table = self.parse_table_factor()?;
+                let table = self.parse_table_factor_with_pivot()?;
                 let span = Span::new(start, self.last_end);
                 joins.push(Join {
                     kind: JoinKind::Cross,
@@ -1269,7 +1546,7 @@ impl<'src> Parser<'src> {
             let Some((kind, natural, asof)) = self.parse_join_kind()? else {
                 break;
             };
-            let table = self.parse_table_factor()?;
+            let table = self.parse_table_factor_with_pivot()?;
             let mut condition = None;
             let mut using = Vec::new();
             if natural {
@@ -1671,7 +1948,22 @@ impl<'src> Parser<'src> {
             } else if self.at_any_keyword(&["TRUE", "FALSE", "UNKNOWN"]) {
                 return self.unsupported_current("IS TRUE, IS FALSE, or IS UNKNOWN");
             } else if self.at_keyword("DISTINCT") {
-                return self.unsupported_current("IS DISTINCT FROM");
+                self.advance();
+                self.expect_keyword("FROM")?;
+                // DuckDB と同じく、右辺は比較式として解析する。
+                let right = self.parse_comparison()?;
+                let span = Span::new(expr.span().start(), right.span().end());
+                let op = if negated {
+                    BinaryOp::IsNotDistinctFrom
+                } else {
+                    BinaryOp::IsDistinctFrom
+                };
+                expr = Expr::Binary {
+                    op,
+                    left: Box::new(expr),
+                    right: Box::new(right),
+                    span,
+                };
             } else {
                 return self.syntax(self.current_span(), "expected NULL after IS");
             }
@@ -3731,7 +4023,6 @@ mod tests {
         for source in [
             "SELECT a FROM t AT (VERSION => 1)",
             "SELECT a FROM t TABLESAMPLE 10%",
-            "SELECT a FROM t PIVOT (sum(a) FOR b IN (1))",
             "SELECT a FROM t UNPIVOT (a FOR b IN (c, d))",
             "SELECT a FROM t LATERAL",
             "SELECT a FROM t AS x(a)",
@@ -4288,7 +4579,6 @@ mod tests {
             "SELECT a FROM t WHERE a GLOB 'x'",
             "SELECT a FROM t WHERE a SIMILAR TO 'x'",
             "SELECT a FROM t WHERE a IS TRUE",
-            "SELECT a FROM t WHERE a IS DISTINCT FROM b",
             "SELECT a FROM t WHERE a ISNULL",
             "SELECT a FROM t WHERE a = b.c.d",
             "SELECT a FROM t WHERE a = b.c()",
@@ -4818,11 +5108,7 @@ mod tests {
     #[test]
     fn rejects_valid_duckdb_queries_outside_the_subset() {
         // DuckDB では動くが Ake の SQL の対象外のクエリを拒否する
-        for source in [
-            "SELECT FROM t",
-            "SELECT a",
-            "SELECT a FROM t WHERE (a, b) = (1, 2)",
-        ] {
+        for source in ["SELECT FROM t", "SELECT a FROM t WHERE (a, b) = (1, 2)"] {
             assert_eq!(
                 error_kind(source),
                 ParseErrorKind::Unsupported,

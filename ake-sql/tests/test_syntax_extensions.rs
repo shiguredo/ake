@@ -661,3 +661,310 @@ fn unpivot_rejects_unknown_columns_and_incompatible_types() {
         "共通型のない ON カラム"
     );
 }
+
+#[test]
+fn fromless_select_works_without_from() {
+    // FROM のない SELECT は 1 行の入力を対象にする
+    let result = run("SELECT 1 AS one");
+    assert_eq!(result.row_count, 1, "1 行");
+    assert_eq!(column_names(&result), vec!["one"], "カラム名");
+    assert_eq!(result.columns[0].data_type, Type::Int32, "型");
+    assert_column(&result, 0, &[Value::Int32(1)]);
+
+    let result = run("SELECT 1 + 1 AS two, lower('ABC') AS low");
+    assert_column(&result, 0, &[Value::Int32(2)]);
+    assert_column(&result, 1, &[text("abc")]);
+
+    // WHERE で 1 行を絞り込める
+    let result = run("SELECT 1 AS x WHERE false");
+    assert_eq!(result.row_count, 0, "WHERE false は 0 行");
+    let result = run("SELECT 1 AS x WHERE true");
+    assert_eq!(result.row_count, 1, "WHERE true は 1 行");
+
+    // 集計は 1 行の入力を対象にする
+    let result = run("SELECT count(*) AS n");
+    assert_column(&result, 0, &[Value::Int64(1)]);
+    let result = run("SELECT count(*) AS n WHERE false");
+    assert_column(&result, 0, &[Value::Int64(0)]);
+    let result = run("SELECT sum(1) AS s");
+    assert_column(&result, 0, &[Value::Int128(1)]);
+
+    // ウィンドウ関数と集合演算と ORDER BY と LIMIT も動く
+    let result = run("SELECT row_number() OVER () AS rn, sum(1) OVER () AS s");
+    assert_column(&result, 0, &[Value::Int64(1)]);
+    assert_column(&result, 1, &[Value::Int128(1)]);
+    let result = run("SELECT 1 AS x UNION SELECT 2 ORDER BY x");
+    assert_column(&result, 0, &[Value::Int32(1), Value::Int32(2)]);
+    let result = run("SELECT 1 AS x ORDER BY 1 LIMIT 1");
+    assert_eq!(result.row_count, 1, "LIMIT 1");
+    let result = run("SELECT DISTINCT 1 AS x");
+    assert_eq!(result.row_count, 1, "DISTINCT");
+
+    // スカラーサブクエリと EXISTS も FROM なしで使える
+    let result = run("SELECT (SELECT 1 + 2) AS v");
+    assert_column(&result, 0, &[Value::Int32(3)]);
+    let result = run("SELECT EXISTS (SELECT 1) AS e");
+    assert_column(&result, 0, &[Value::Boolean(true)]);
+}
+
+#[test]
+fn fromless_select_rejects_wildcard() {
+    // FROM のない SELECT * は束縛できない
+    assert_eq!(
+        bind_error("SELECT *"),
+        BindErrorKind::Unsupported,
+        "FROM のないワイルドカードを拒否する"
+    );
+}
+
+#[test]
+fn values_works_as_statement_and_table_factor() {
+    // トップレベルの VALUES
+    let result = run("VALUES (1, 'a'), (2, 'b')");
+    assert_eq!(result.row_count, 2, "2 行");
+    assert_eq!(column_names(&result), vec!["col0", "col1"], "カラム名");
+    assert_eq!(result.columns[0].data_type, Type::Int32, "col0 の型");
+    assert_eq!(result.columns[1].data_type, Type::Varchar, "col1 の型");
+    assert_column(&result, 0, &[Value::Int32(1), Value::Int32(2)]);
+    assert_column(&result, 1, &[text("a"), text("b")]);
+
+    // ORDER BY と集合演算と CTE
+    let result = run("VALUES (1), (2) ORDER BY 1 DESC");
+    assert_column(&result, 0, &[Value::Int32(2), Value::Int32(1)]);
+    let result = run("VALUES (1) UNION SELECT 2 ORDER BY 1");
+    assert_column(&result, 0, &[Value::Int32(1), Value::Int32(2)]);
+    let result = run("WITH v AS (VALUES (1), (2)) SELECT * FROM v ORDER BY col0");
+    assert_column(&result, 0, &[Value::Int32(1), Value::Int32(2)]);
+
+    // FROM のテーブル因子としての VALUES と列別名
+    let result = run("SELECT x, y FROM (VALUES (1, 'a'), (2, 'b')) AS t(x, y) ORDER BY x");
+    assert_eq!(column_names(&result), vec!["x", "y"], "列別名");
+    assert_column(&result, 0, &[Value::Int32(1), Value::Int32(2)]);
+    assert_column(&result, 1, &[text("a"), text("b")]);
+    let result = run("SELECT * FROM (VALUES (1))");
+    assert_eq!(column_names(&result), vec!["col0"], "別名なしのカラム名");
+    assert_column(&result, 0, &[Value::Int32(1)]);
+
+    // NULL と型の統一
+    let result = run("VALUES (NULL), (1)");
+    assert_eq!(result.columns[0].data_type, Type::Int32, "NULL と整数の型");
+    assert_column(&result, 0, &[Value::Null, Value::Int32(1)]);
+
+    // VALUES とテーブルの結合
+    let result = run(
+        "SELECT events.id, t.x FROM events JOIN (VALUES (1), (2)) AS t(x) ON events.id = t.x ORDER BY events.id",
+    );
+    assert_column(&result, 0, &[Value::Int64(1), Value::Int64(2)]);
+    assert_column(&result, 1, &[Value::Int32(1), Value::Int32(2)]);
+}
+
+#[test]
+fn pivot_creates_columns_for_explicit_values() {
+    // IN を明示した値ごとに集計結果の列を作る
+    let result = run("PIVOT events ON kind IN ('a', 'b') USING sum(value) GROUP BY id ORDER BY id");
+    assert_eq!(column_names(&result), vec!["id", "a", "b"], "出力カラム名");
+    assert_eq!(result.columns[1].data_type, Type::Int128, "sum の型");
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(4),
+        ],
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(10),
+            Value::Int128(20),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+    assert_column(
+        &result,
+        2,
+        &[Value::Null, Value::Null, Value::Int128(30), Value::Null],
+    );
+
+    // FROM のテーブル節としての PIVOT
+    let result = run("SELECT * FROM events PIVOT (sum(value) FOR kind IN ('a', 'b')) ORDER BY id");
+    assert_eq!(
+        column_names(&result),
+        vec!["id", "a", "b"],
+        "テーブル節の出力"
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(10),
+            Value::Int128(20),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+
+    // 複数集計と別名
+    let result = run(
+        "PIVOT events ON kind IN ('a', 'b') USING sum(value) AS total, count(value) AS n GROUP BY id ORDER BY id",
+    );
+    assert_eq!(
+        column_names(&result),
+        vec!["id", "a_total", "a_n", "b_total", "b_n"],
+        "複数集計の出力カラム名"
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(10),
+            Value::Int128(20),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+    assert_column(
+        &result,
+        2,
+        &[
+            Value::Int64(1),
+            Value::Int64(1),
+            Value::Int64(0),
+            Value::Int64(0),
+        ],
+    );
+    assert_column(
+        &result,
+        4,
+        &[
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(1),
+            Value::Int64(0),
+        ],
+    );
+
+    // IN の値の別名
+    let result = run(
+        "PIVOT events ON kind IN ('a' AS audio, 'b' AS video) USING sum(value) GROUP BY id ORDER BY id",
+    );
+    assert_eq!(
+        column_names(&result),
+        vec!["id", "audio", "video"],
+        "IN の別名"
+    );
+}
+
+#[test]
+fn pivot_groups_implicitly_and_handles_null_values() {
+    // GROUP BY を省略した場合は ON と集計で使わないカラムでグループ化する
+    let result = run("PIVOT events ON kind IN ('a', 'b') USING count(*) ORDER BY id");
+    assert_eq!(
+        column_names(&result),
+        vec!["id", "value", "a", "b"],
+        "暗黙のグループキー"
+    );
+    assert_column(
+        &result,
+        0,
+        &[
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Int64(4),
+        ],
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int32(10),
+            Value::Int32(20),
+            Value::Int32(30),
+            Value::Null,
+        ],
+    );
+    assert_column(
+        &result,
+        2,
+        &[
+            Value::Int64(1),
+            Value::Int64(1),
+            Value::Int64(0),
+            Value::Int64(0),
+        ],
+    );
+    assert_column(
+        &result,
+        3,
+        &[
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(1),
+            Value::Int64(1),
+        ],
+    );
+
+    // NULL を IN に含めると NULL の行も集計できる
+    let result = run(
+        "PIVOT (SELECT id, CASE WHEN value IS NULL THEN NULL ELSE kind END AS kind, value FROM events) ON kind IN (NULL, 'a') USING count(*) GROUP BY id ORDER BY id",
+    );
+    assert_eq!(
+        column_names(&result),
+        vec!["id", "NULL", "a"],
+        "NULL のピボット列"
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(1),
+        ],
+    );
+    assert_column(
+        &result,
+        2,
+        &[
+            Value::Int64(1),
+            Value::Int64(1),
+            Value::Int64(0),
+            Value::Int64(0),
+        ],
+    );
+
+    // ORDER BY と LIMIT とテーブル別名
+    let result = run(
+        "PIVOT events ON kind IN ('a', 'b') USING sum(value) GROUP BY id ORDER BY id DESC LIMIT 2",
+    );
+    assert_column(&result, 0, &[Value::Int64(4), Value::Int64(3)]);
+    let result = run(
+        "SELECT p.id, p.a FROM events PIVOT (sum(value) FOR kind IN ('a', 'b')) AS p ORDER BY p.id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Int128(10),
+            Value::Int128(20),
+            Value::Null,
+            Value::Null,
+        ],
+    );
+}
+
+#[test]
+fn pivot_rejects_non_aggregate_using() {
+    // USING には集計関数を書く必要がある
+    assert_eq!(
+        bind_error("PIVOT events ON kind IN ('a') USING value GROUP BY id"),
+        BindErrorKind::Type,
+        "集計でない USING を拒否する"
+    );
+}

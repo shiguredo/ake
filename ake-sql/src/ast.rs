@@ -221,6 +221,22 @@ pub enum SelectExpr {
 pub enum TableFactor {
     /// テーブル。
     Table(TableRef),
+    /// FROM のない SELECT が使う 1 行の入力。
+    SingleRow {
+        /// 参照の範囲。
+        span: Span,
+    },
+    /// VALUES の行。
+    Values {
+        /// 行の式。各行は同じ数の式を持つ。
+        rows: Vec<Vec<Expr>>,
+        /// テーブルの別名。
+        alias: Option<Alias>,
+        /// 出力カラムの別名。
+        columns: Vec<Ident>,
+        /// 参照の範囲。
+        span: Span,
+    },
     /// 派生テーブル。
     Subquery {
         /// 内側の SELECT。
@@ -262,6 +278,26 @@ pub enum TableFactor {
         /// 参照の範囲。
         span: Span,
     },
+    /// PIVOT の対象。
+    ///
+    /// `ON` のカラムの値ごとに集計結果を列へ並べる。`IN` を明示した値だけを
+    /// 対象にし、値の自動検出は行わない。
+    Pivot {
+        /// 集計する元のテーブル参照。
+        source: Box<TableFactor>,
+        /// ピボットするカラム。
+        on: Ident,
+        /// ピボットする値とその別名。
+        values: Vec<PivotValue>,
+        /// 集計の一覧。
+        aggregates: Vec<PivotAggregate>,
+        /// 明示した GROUP BY の式。空の場合は ON と集計で使わないカラムでグループ化する。
+        group_by: Vec<Expr>,
+        /// テーブルの別名。
+        alias: Option<Alias>,
+        /// 参照の範囲。
+        span: Span,
+    },
 }
 
 impl TableFactor {
@@ -269,9 +305,12 @@ impl TableFactor {
     pub fn alias(&self) -> Option<&Alias> {
         match self {
             Self::Table(table) => table.alias.as_ref(),
+            Self::SingleRow { .. } => None,
+            Self::Values { alias, .. } => alias.as_ref(),
             Self::Subquery { alias, .. } => alias.as_ref(),
             Self::Unpivot { .. } => None,
             Self::Unnest { alias, .. } => alias.as_ref(),
+            Self::Pivot { alias, .. } => alias.as_ref(),
         }
     }
 
@@ -279,11 +318,36 @@ impl TableFactor {
     pub fn span(&self) -> Span {
         match self {
             Self::Table(table) => table.span,
+            Self::SingleRow { span } => *span,
+            Self::Values { span, .. } => *span,
             Self::Subquery { span, .. } => *span,
             Self::Unpivot { span, .. } => *span,
             Self::Unnest { span, .. } => *span,
+            Self::Pivot { span, .. } => *span,
         }
     }
+}
+
+/// PIVOT の `IN` に並べる値。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PivotValue {
+    /// 値の式。定数として束縛する。
+    pub expr: Expr,
+    /// 出力カラム名の別名。
+    pub alias: Option<Alias>,
+    /// 値の範囲。
+    pub span: Span,
+}
+
+/// PIVOT の集計。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PivotAggregate {
+    /// 集計関数の呼び出し。
+    pub expr: Expr,
+    /// 出力カラム名の別名。
+    pub alias: Option<Alias>,
+    /// 集計の範囲。
+    pub span: Span,
 }
 
 /// FROM のテーブル。

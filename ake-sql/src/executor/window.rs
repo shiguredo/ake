@@ -10,14 +10,17 @@ use crate::aggregate::AggregateFunction;
 use crate::ast::{WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunction};
 use crate::batch::{Batch, Column};
 use crate::exec_error::{ExecError, ExecErrorKind};
-use crate::plan::{AggregateCall, WindowCall, WindowOrder};
+use crate::plan::{AggregateCall, BoundExpr, WindowCall, WindowOrder};
 use crate::types::Type;
 use crate::value::Value;
 
 use super::ExecContext;
-use super::aggregate::{aggregate_state, update_aggregate_state};
+use super::aggregate::{
+    QuantileMethod, aggregate_state, numeric_value_as_f64, update_aggregate_state,
+};
 use super::expression::{
-    ValueKey, compare_f64, compare_for_grouping, compare_for_sorting, eval_expr,
+    ValueKey, compare_f64, compare_for_grouping, compare_for_sorting, compare_non_null_values,
+    eval_expr,
 };
 
 /// ウィンドウ関数を計算し、入力のカラムの後ろに結果を追加する。
@@ -559,6 +562,16 @@ fn compute_window_partition(
                 group_start = group_end;
             }
         }
+        WindowFunction::Aggregate(function)
+            if matches!(
+                function,
+                AggregateFunction::Median
+                    | AggregateFunction::QuantileCont
+                    | AggregateFunction::QuantileDisc
+            ) =>
+        {
+            compute_quantile_window(input, call, function, entries, result, context)?;
+        }
         WindowFunction::CountStar | WindowFunction::Aggregate(_) => {
             let aggregate = match call.function {
                 WindowFunction::CountStar => AggregateCall {
@@ -745,4 +758,269 @@ fn compute_window_partition(
         }
     }
     Ok(())
+}
+
+/// 分位点ウィンドウを計算する。
+///
+/// パーティションごとに値の順位を圧縮し、Fenwick 木でフレーム内の件数を管理する。
+/// フレームの開始と終了の移動に合わせて値を追加・削除するため、行ごとにソート
+/// し直す処理は行わない。
+fn compute_quantile_window(
+    input: &Batch,
+    call: &WindowCall,
+    function: AggregateFunction,
+    entries: &[WindowRow],
+    result: &mut [Value],
+    context: &mut ExecContext,
+) -> Result<(), ExecError> {
+    let (quantile_position, method) = quantile_spec(function, &call.arguments)?;
+    let value_expr = call.arguments.first().ok_or_else(|| {
+        ExecError::new(
+            ExecErrorKind::InvalidPlan,
+            "quantile value argument is missing",
+        )
+    })?;
+    // パーティションの行ごとに分位点の引数を 1 回だけ評価する。
+    let mut values = Vec::with_capacity(entries.len());
+    let mut sorted_values = Vec::new();
+    for entry in entries {
+        let row = input.row(entry.index)?;
+        let value = eval_expr(value_expr, &row, context)?;
+        if value.is_null() {
+            values.push(None);
+        } else {
+            sorted_values.push(value.clone());
+            values.push(Some(value));
+        }
+    }
+    sorted_values.sort_by(compare_non_null_values);
+    sorted_values.dedup_by(|left, right| compare_non_null_values(left, right) == Ordering::Equal);
+    let mut ranks = Vec::with_capacity(entries.len());
+    for value in &values {
+        match value {
+            Some(value) => {
+                let rank = sorted_values
+                    .binary_search_by(|probe| compare_non_null_values(probe, value))
+                    .expect("quantile value must exist in sorted values");
+                ranks.push(Some(rank));
+            }
+            None => ranks.push(None),
+        }
+    }
+
+    let frame = effective_window_frame(call);
+    let peers = PeerGroups::new(entries);
+    let range_info = if frame.units == WindowFrameUnits::Range && window_frame_has_offset(&frame) {
+        Some(RangeOrderInfo::new(entries))
+    } else {
+        None
+    };
+    // フレーム境界を先に求め、通常のフレームで境界が単調に進むかを確かめる。
+    let mut bounds = Vec::with_capacity(entries.len());
+    let mut monotonic = true;
+    let mut previous = (0usize, 0usize);
+    for position in 0..entries.len() {
+        let (start, end) = window_frame_bounds(
+            entries,
+            position,
+            &frame,
+            &call.order_by,
+            &peers,
+            range_info.as_ref(),
+        );
+        let start = start.min(entries.len());
+        let end_exclusive = if end < 0 {
+            0
+        } else {
+            (end as usize + 1).min(entries.len())
+        };
+        let bound = if start >= end_exclusive {
+            (start, start)
+        } else {
+            (start, end_exclusive)
+        };
+        if position > 0 && (bound.0 < previous.0 || bound.1 < previous.1) {
+            monotonic = false;
+        }
+        previous = bound;
+        bounds.push(bound);
+    }
+
+    let mut fenwick = FenwickCounts::new(sorted_values.len());
+    let mut current_start = 0usize;
+    let mut current_end = 0usize;
+    for (row_position, &(start, end)) in bounds.iter().enumerate() {
+        if monotonic {
+            while current_end < end {
+                if let Some(rank) = ranks[current_end] {
+                    fenwick.add(rank, 1);
+                }
+                current_end += 1;
+            }
+            while current_start < start {
+                if let Some(rank) = ranks[current_start] {
+                    fenwick.add(rank, -1);
+                }
+                current_start += 1;
+            }
+        } else {
+            // 境界が単調でない特殊なフレームは、その位置のフレームを作り直す。
+            fenwick = FenwickCounts::new(sorted_values.len());
+            for rank in ranks.iter().take(end).skip(start) {
+                if let Some(rank) = *rank {
+                    fenwick.add(rank, 1);
+                }
+            }
+            current_start = start;
+            current_end = end;
+        }
+        result[entries[row_position].index] = quantile_from_fenwick(
+            &sorted_values,
+            &fenwick,
+            quantile_position,
+            method,
+            call.data_type,
+        );
+    }
+    Ok(())
+}
+
+/// 分位点ウィンドウの位置と補間の有無を返す。
+fn quantile_spec(
+    function: AggregateFunction,
+    arguments: &[BoundExpr],
+) -> Result<(f64, QuantileMethod), ExecError> {
+    match function {
+        AggregateFunction::Median => Ok((0.5, QuantileMethod::Continuous)),
+        AggregateFunction::QuantileCont | AggregateFunction::QuantileDisc => {
+            let Some(BoundExpr::Literal {
+                value: Value::Float64(position),
+            }) = arguments.get(1)
+            else {
+                return Err(ExecError::new(
+                    ExecErrorKind::InvalidPlan,
+                    "quantile position is not a literal",
+                ));
+            };
+            let method = if function == AggregateFunction::QuantileDisc {
+                QuantileMethod::Discrete
+            } else {
+                QuantileMethod::Continuous
+            };
+            Ok((*position, method))
+        }
+        _ => Err(ExecError::new(
+            ExecErrorKind::InvalidPlan,
+            "window function is not a quantile aggregate",
+        )),
+    }
+}
+
+/// フレーム内の値から分位点を求める。
+fn quantile_from_fenwick(
+    sorted_values: &[Value],
+    fenwick: &FenwickCounts,
+    position: f64,
+    method: QuantileMethod,
+    data_type: Type,
+) -> Value {
+    let count = fenwick.total();
+    if count == 0 {
+        return Value::Null;
+    }
+    match method {
+        QuantileMethod::Discrete => {
+            let p = position.abs().min(1.0);
+            let product = p * count as f64;
+            let truncated = product as usize;
+            let ceiling = if product == truncated as f64 {
+                truncated
+            } else {
+                truncated + 1
+            };
+            let index = ceiling.saturating_sub(1).min(count - 1);
+            let rank = if position < 0.0 {
+                count - 1 - index
+            } else {
+                index
+            };
+            sorted_values[fenwick.kth(rank as i64 + 1)].clone()
+        }
+        QuantileMethod::Continuous => {
+            let p = if position < 0.0 {
+                1.0 + position
+            } else {
+                position
+            };
+            let p = p.clamp(0.0, 1.0);
+            let index = p * (count - 1) as f64;
+            let lower = index as usize;
+            let upper = if index == lower as f64 {
+                lower
+            } else {
+                lower + 1
+            };
+            let fraction = index - lower as f64;
+            let left = numeric_value_as_f64(&sorted_values[fenwick.kth(lower as i64 + 1)]);
+            let right = numeric_value_as_f64(&sorted_values[fenwick.kth(upper as i64 + 1)]);
+            let value = left + (right - left) * fraction;
+            match data_type {
+                Type::Float32 => Value::Float32(value as f32),
+                _ => Value::Float64(value),
+            }
+        }
+    }
+}
+
+/// 順位ごとの件数を管理する Fenwick 木。
+struct FenwickCounts {
+    /// 1 始まりの木。添字 0 は使わない。
+    tree: Vec<i64>,
+    /// 全体の件数。
+    total: i64,
+}
+
+impl FenwickCounts {
+    /// 順位の数から木を作る。
+    fn new(len: usize) -> Self {
+        Self {
+            tree: vec![0; len + 1],
+            total: 0,
+        }
+    }
+
+    /// 指定した順位の件数を加算する。
+    fn add(&mut self, rank: usize, delta: i64) {
+        let mut index = rank + 1;
+        while index < self.tree.len() {
+            self.tree[index] += delta;
+            index += index.isolate_lowest_one();
+        }
+        self.total += delta;
+    }
+
+    /// 全体の件数を返す。
+    fn total(&self) -> usize {
+        usize::try_from(self.total).unwrap_or(0)
+    }
+
+    /// 1 始まりの順位 k の要素が入っている順位を返す。
+    fn kth(&self, k: i64) -> usize {
+        let len = self.tree.len().saturating_sub(1);
+        let mut index = 0usize;
+        let mut step = 1usize;
+        while step * 2 <= len {
+            step *= 2;
+        }
+        let mut remaining = k;
+        while step > 0 {
+            let next = index + step;
+            if next <= len && self.tree[next] < remaining {
+                index = next;
+                remaining -= self.tree[next];
+            }
+            step >>= 1;
+        }
+        index
+    }
 }

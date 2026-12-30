@@ -5,7 +5,7 @@ DuckDB-Wasm で書いた SQL が、Ake ではそのまま動かないことが�
 > [!NOTE]
 > ブラウザにため込んだデータを広く解析する場合は、DuckDB-Wasm を使う。
 
-DuckDB-Wasm との互換性は、DuckDB-Wasm では `FROM` を `iceberg_scan('<テーブルの場所>')` に置き換えて実行することを前提にする。そのため、`FROM` のない `SELECT` や `VALUES`、`TABLE` のようにテーブルを読まない構文は対象に含めない。
+DuckDB-Wasm との互換性は、テーブルを読むクエリでは DuckDB-Wasm の `FROM` を `iceberg_scan('<テーブルの場所>')` に置き換えて実行することを前提にする。`FROM` のない `SELECT` や `VALUES` のようにテーブルを読まないクエリは、DuckDB-Wasm でそのまま実行して比較する。`TABLE` は未対応である。
 
 ## 使い方
 
@@ -55,21 +55,22 @@ result.columns[2];
 - `UNION`、`UNION ALL`、`INTERSECT`、`INTERSECT ALL`、`EXCEPT`、`EXCEPT ALL`
 - `FROM` の派生テーブル、スカラーサブクエリ、`IN` / `NOT IN` / `EXISTS` / `NOT EXISTS` サブクエリ、相関サブクエリ
 - `WITH` 句による非再帰 CTE、CTE のカラム別名、先行 CTE の参照
-- ウィンドウ関数: `row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg` (`mean`)、`min`、`max`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`lag`、`lead`、`first_value`、`last_value`
+- ウィンドウ関数: `row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg` (`mean`)、`min`、`max`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`median`、`quantile_cont`、`quantile_disc` (`quantile`)、`lag`、`lead`、`first_value`、`last_value`
 - `OVER` の `PARTITION BY` と `ORDER BY`
 - ウィンドウのフレーム指定 (`ROWS`、`RANGE`、`GROUPS`、`PRECEDING`、`FOLLOWING`、`UNBOUNDED`、`CURRENT ROW`)
 - `GROUP BY` や集計関数とウィンドウ関数の併用
 - `*`、`table.*`、式、別名
 - `WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、`DISTINCT ON (式, ...)`
-- `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文
-- 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`median`、`quantile_cont`、`quantile_disc` (`quantile`)、`DISTINCT`、`FILTER (WHERE ...)`
+- `GROUP BY ALL`、`ORDER BY ALL`、簡易 `UNPIVOT` 文、`PIVOT` (`IN` を明示する簡易文と `FROM` のテーブル節)
+- `FROM` のない `SELECT` と `VALUES` (`VALUES` の文とテーブル因子)
+- 集計関数: `count`、`sum`、`min`、`max`、`avg`、`mean`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`median`、`quantile_cont`、`quantile_disc` (`quantile`)、`string_agg`、`DISTINCT`、`FILTER (WHERE ...)`
 - スカラー関数: `COALESCE`、`CAST` / `TRY_CAST`、`lower` (`lcase`)、`upper` (`ucase`)、`length` (`char_length`、`character_length`、`len`)、`split_part`、`json_extract` (`json_extract_path`)、`json_extract_string` (`json_extract_path_text`)、`regexp_matches`、`regexp_full_match`、`regexp_extract`、`regexp_replace`、`regexp_extract_all`、`epoch_ms`、`to_timestamp`、`make_timestamp`、`make_date`、`make_time`、`last_day`、`date_trunc`、`date_part` (`datepart`)、`date_diff` (`datediff`、`date_sub`、`datesub`)、`strftime`、`strptime`、`try_strptime`、`timezone`、`time_bucket`、`now`、`transaction_timestamp`、`get_current_timestamp`、`current_date`、`today`、`current_localtimestamp`、`current_localtime`
 - `DECIMAL` の加減算・乗算・剰余、`DECIMAL` を結果型にする式、`DECIMAL` を返す集計
 - `TIMESTAMP` / `TIMESTAMPTZ` / `DATE` / `TIME` / `INTERVAL` の型、型リテラル、比較、キャスト、時間型の並び替え・グループ化・集計
 - 裸の `current_timestamp` / `current_date` / `localtimestamp` / `localtime`
 - `DATE` / `TIME` / `TIMESTAMP` / `TIMESTAMPTZ` / `INTERVAL` の `date_part` / `EXTRACT` と成分関数 (`year`、`month`、`day`、`hour`、`minute`、`second`、`dayofweek`、`yearweek`、`dayname` など)
 - 時間型の算術演算、`INTERVAL` の加減算と乗除算と平均、現在時刻、`AT TIME ZONE`、IANA タイムゾーン名
-- 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
+- 式: 算術演算、比較、`AND` / `OR` / `NOT`、`IS NULL` / `IS NOT NULL`、`IS DISTINCT FROM` / `IS NOT DISTINCT FROM`、`IN`、`BETWEEN`、`CASE`、`LIKE` / `ILIKE`、`||`、`->` / `->>`、`~` / `!~` / `~*` / `!~*`、括弧
 - `ORDER BY` の `ASC` / `DESC`、`NULLS FIRST` / `NULLS LAST`
 - `LIMIT` と `OFFSET` はどちらの順でも書ける
 - `GROUP BY` と `ORDER BY` では、選択リストの別名と序数を使える (`GROUP BY ALL` と `ORDER BY ALL` を除く)
@@ -82,30 +83,31 @@ result.columns[2];
 - 再帰 CTE (`WITH RECURSIVE`)、`MATERIALIZED` / `NOT MATERIALIZED`
 - `WHERE` や `HAVING`、`ORDER BY` など、選択リスト・`QUALIFY`・`DISTINCT ON` 以外でのウィンドウ関数
 - 名前付きウィンドウ、ウィンドウ関数の `FILTER` と `DISTINCT`
-- 分位点集計 (`median`、`quantile_cont`、`quantile_disc`) のウィンドウ関数
 - `USING`、`NATURAL JOIN`、`SEMI JOIN`、`ANTI JOIN`、`ASOF RIGHT JOIN`、`ASOF FULL JOIN`
 - 集合演算のオペランドを括弧で囲む構文、集合演算の `ORDER BY` の式
 - 上記のスカラー関数以外 (`regexp_like` など) と、`iceberg_scan` などのテーブル関数
-- `IS TRUE` / `IS FALSE` / `IS UNKNOWN`、`IS DISTINCT FROM`、`ISNULL` / `NOTNULL`
+- `IS TRUE` / `IS FALSE` / `IS UNKNOWN`、`ISNULL` / `NOTNULL`
 - `STRUCT` 型、ネストした `LIST`、リストの添字 (`col[1]`)、選択リストの `UNNEST`、`LEFT JOIN UNNEST`、`UNNEST` だけの `FROM`、`TIMESTAMP(p)` と `TIME(p)` の精度指定
 - 書き込み (`INSERT`、`UPDATE`、`DELETE`、`CREATE`)
 - JSON テーブル、JSON 型のカラム、VARIANT 型のカラム、Iceberg の `timestamp` (タイムゾーンなし) のカラム、Ake が書く形式以外の Parquet
 - 過去のスナップショットの指定。読むのは現在のスナップショットだけ
 - 結果のストリーミング。`QueryResult` はすべての行をメモリに載せる
 - 複数テーブルのクエリでのスキャンのストリーミング。スキャン層がすべての入力バッチをメモリに載せる
-- `FROM` のない `SELECT`、`VALUES`、`TABLE`、空の選択リスト、複数の文
+- `TABLE`、空の選択リスト、複数の文
 - 集計関数の中の `ORDER BY`、`WITHIN GROUP`
 - `UNPIVOT` のテーブル節 (`FROM t UNPIVOT (...)`)、`INCLUDE NULLS`、`COLUMNS(*)`、`ON` の式と `(a, b) AS 名前` のグループ化、複数の `VALUE` カラム、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT`
 - `current_time` / `get_current_time` (`TIME WITH TIME ZONE`)、`infinity` / `-infinity`
 - `TIME` に対する `date_trunc` と `strftime`、`INTERVAL` に対する `strftime` と `date_diff` と `date_sub`、時間型ごとに使えない成分関数
 - `date_part` の配列指定 (`date_part(['year', ...], ts)` の STRUCT を返す形)
-- `PIVOT` とその他の DuckDB 構文
+- `PIVOT` の `IN` なし自動列検出、複数の `ON` / `FOR` カラム、`USING` を省略した簡易 `PIVOT`、その他の DuckDB 構文
 
 ## テーブルの指定
 
-`FROM` と `JOIN` にはテーブル名を指定する。テーブルは `openTable()` で登録済みで、カタログに記録されている必要がある。JSON テーブルは未対応である。
+テーブルを読むクエリでは、`FROM` と `JOIN` にテーブル名を指定する。テーブルは `openTable()` で登録済みで、カタログに記録されている必要がある。JSON テーブルは未対応である。`FROM` のない `SELECT` と `VALUES` はテーブル名を指定しない。
 
 DuckDB-Wasm へ移行するときは、`FROM` を `iceberg_scan('<テーブルの場所>')` に置き換える。Ake は `iceberg_scan` テーブル関数を実装しない。
+
+`FROM` のない `SELECT` と `VALUES` はテーブルを読まないため、DuckDB-Wasm でもそのまま実行して比較する。テーブルと `VALUES` を混ぜたクエリでは、テーブルの `FROM` だけを `iceberg_scan` に置き換える。
 
 ## JOIN
 
@@ -198,6 +200,8 @@ ORDER BY t.id
 ## 式
 
 式には、比較 (`=`、`<>`、`<`、`<=`、`>`、`>=`)、論理 (`AND`、`OR`、`NOT`)、算術 (`+`、`-`、`*`、`/`、`//`、`%`)、`IS NULL` / `IS NOT NULL`、`IN` / `NOT IN`、`BETWEEN` / `NOT BETWEEN` を書ける。`/` は浮動小数点の除算、`//` は整数の除算、`%` は剰余である。比較と論理演算は SQL の三値論理に従う。`IN` / `NOT IN` は値のリストとサブクエリを受け付ける。`BETWEEN` は両端を含む。`||` は文字列の連結、`->` と `->>` は JSON の抽出、`~`、`!~`、`~*`、`!~*` は正規表現のマッチに使う。`||` は比較より強く、加算より弱い。`->` と `->>` は加算より弱く、`||` より強い。
+
+`IS DISTINCT FROM` と `IS NOT DISTINCT FROM` は NULL を安全に比較する。両辺が NULL なら「異ならない」とし、片方だけ NULL なら「異なる」とする。両方非 NULL なら `=` / `<>` と同じ順序で比べる。`NaN` どうしは異ならず、リストのネストした NULL も等しいものとして扱う。`IS DISTINCT FROM` は比較演算子より低い優先順位で、右辺には比較式を書ける。
 
 `||` は、文字列、真偽値、整数、`DECIMAL` を文字列に変換して連結する。どちらかが NULL なら NULL を返す。バイト列どうしはバイト列として連結する。浮動小数点 (`FLOAT` / `DOUBLE`) と、バイト列と文字列などの混在は未対応である。
 
@@ -611,7 +615,11 @@ ORDER BY kind
 
 `DISTINCT` と `FILTER` は同じ集計に同時に付けられる。`FILTER` の条件が NULL になる行は、条件を満たさないものとして扱う。ウィンドウ関数に `DISTINCT` や `FILTER` は付けられない。集計関数の中の `ORDER BY` と `WITHIN GROUP` は未対応である。
 
+`string_agg(x, sep)` は、NULL でない `x` を区切り文字 `sep` で連結して `VARCHAR` を返す。`sep` は定数式でなければならず、`NULL` の場合は結果全体が NULL になる。`x` が NULL の行は無視し、連結する値が 1 つもなければ NULL を返す。第 1 引数は `CAST` で `VARCHAR` に変換できる型を受け付ける。`DISTINCT`、`FILTER`、`OVER` を使える。集計関数の中の `ORDER BY` は未対応である。
+
 `median(x)` は中央値を、`quantile_cont(x, pos)` は補間ありの分位点を、`quantile_disc(x, pos)` は補間なしの分位点を返す。`quantile` は `quantile_disc` の別名である。入力は整数と浮動小数点で、NULL の行は無視する。空のグループとすべて NULL のグループは NULL を返す。`median` と `quantile_cont` は整数入力を `DOUBLE`、`FLOAT` を入力にした場合は `FLOAT`、それ以外の浮動小数点入力を `DOUBLE` として返す。`quantile_disc` は引数と同じ型を返す。`pos` は数値のリテラルで、-1 から 1 の範囲でなければならない。負の位置は上位からの位置として扱い、`-0.25` は `0.75` と同じ位置になる。`quantile_cont` は `p * (n - 1)` の位置を隣接する値で線形補間し、`quantile_disc` は `ceil(p * n) - 1` 番目の値を選ぶ。`DISTINCT` と `FILTER` を使える。分位点は正しい結果を返すためにグループごとに入力値をすべて保持し、グループの行数に比例するメモリを使う。
+
+分位点集計はウィンドウ関数としても使える。ウィンドウでは `pos` は数値のリテラルでなければならず、`DISTINCT` と `FILTER` は付けられない。ウィンドウの分位点は、パーティションごとに値の順位を圧縮して Fenwick 木で順位ごとの件数を管理し、フレームの開始と終了の移動に合わせて値を追加・削除する。そのため、行ごとにソートし直さず、パーティションの行数を n として O(n log n) で計算する。
 
 ## GROUP BY ALL
 
@@ -660,7 +668,7 @@ SELECT x FROM recent ORDER BY x
 
 ## ウィンドウ関数
 
-`row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg` (`mean`)、`min`、`max`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`lag`、`lead`、`first_value`、`last_value` を `OVER` で使える。`OVER` には `PARTITION BY` と `ORDER BY` を指定できる。
+`row_number`、`rank`、`dense_rank`、`count`、`sum`、`avg` (`mean`)、`min`、`max`、`arg_max` (`argmax`、`max_by`)、`arg_min` (`argmin`、`min_by`)、`median`、`quantile_cont`、`quantile_disc` (`quantile`)、`lag`、`lead`、`first_value`、`last_value` を `OVER` で使える。`OVER` には `PARTITION BY` と `ORDER BY` を指定できる。
 
 ```sql
 SELECT id, sum(value) OVER (PARTITION BY kind ORDER BY id) AS running
@@ -685,7 +693,7 @@ ORDER BY kind
 
 フレームは `ROWS`、`RANGE`、`GROUPS` で指定できる。`BETWEEN` で始まりと終わりを指定するか、始まりだけを指定する。始まりだけを指定した場合は、終わりが `CURRENT ROW` になる。境界には `UNBOUNDED PRECEDING`、`UNBOUNDED FOLLOWING`、`CURRENT ROW`、`n PRECEDING`、`n FOLLOWING` を指定できる。`n` は 0 以上の整数リテラルである。
 
-`ROWS` は行数、`RANGE` は `ORDER BY` の値の範囲、`GROUPS` はピアグループの数でフレームを決める。`RANGE` で `PRECEDING` や `FOLLOWING` を使う場合は、`ORDER BY` が 1 つで、その式の型が整数または浮動小数点でなければならない。`RANGE` で `UNBOUNDED` と `CURRENT ROW` だけを使う場合は、複数の `ORDER BY` を指定できる。フレームは `sum`、`avg`、`count`、`min`、`max`、`arg_max`、`arg_min`、`first_value`、`last_value` に影響する。`row_number`、`rank`、`dense_rank`、`lag`、`lead` はフレームに影響されない。`EXCLUDE` は未対応である。
+`ROWS` は行数、`RANGE` は `ORDER BY` の値の範囲、`GROUPS` はピアグループの数でフレームを決める。`RANGE` で `PRECEDING` や `FOLLOWING` を使う場合は、`ORDER BY` が 1 つで、その式の型が整数または浮動小数点でなければならない。`RANGE` で `UNBOUNDED` と `CURRENT ROW` だけを使う場合は、複数の `ORDER BY` を指定できる。フレームは `sum`、`avg`、`count`、`min`、`max`、`arg_max`、`arg_min`、`median`、`quantile_cont`、`quantile_disc`、`first_value`、`last_value` に影響する。`row_number`、`rank`、`dense_rank`、`lag`、`lead` はフレームに影響されない。`EXCLUDE` は未対応である。
 
 `lag` と `lead` のオフセットは 0 以上の整数リテラルで指定する。既定値は省略できる。ウィンドウ関数は `WHERE` の後、`DISTINCT` と `ORDER BY` と `LIMIT` の前に計算する。ウィンドウ関数では、必要な引数と `PARTITION BY` / `ORDER BY` のカラムだけを読み、不要なウィンドウ関数は計算しない。`WHERE` はファイルの枝刈りに使う。
 
@@ -733,7 +741,51 @@ ORDER BY empid, month
 
 元のデータセットにはテーブル名か、括弧で囲んだ `SELECT` を書ける。テーブル参照には別名を付けられる。出力カラムは修飾できない。末尾には `ORDER BY`、`ORDER BY ALL`、`LIMIT`、`OFFSET` を書ける。`ORDER BY` を書かない場合の出力順序は保証しない。`UNPIVOT` は `ON` のカラムごとに元の入力を読み、`UNION ALL` で連結する。
 
-`FROM` に続く `UNPIVOT` のテーブル節、`INCLUDE NULLS`、複数の `VALUE` カラム、`COLUMNS(*)`、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT` は未対応である。`PIVOT` も未対応である。
+`FROM` に続く `UNPIVOT` のテーブル節、`INCLUDE NULLS`、複数の `VALUE` カラム、`COLUMNS(*)`、`WITH` を伴う `UNPIVOT`、サブクエリの中の `UNPIVOT` は未対応である。
+
+## PIVOT
+
+`PIVOT` は、`ON` に指定したカラムの値ごとに集計結果を列へ並べる。`IN` を明示した値だけを列にし、値の自動検出は行わない。
+
+```sql
+PIVOT events
+ON kind IN ('audio' AS a, 'video' AS v)
+USING sum(value) AS total, count(value) AS n
+GROUP BY id
+ORDER BY id
+```
+
+`FROM` のテーブル節としても書ける。
+
+```sql
+SELECT *
+FROM events
+PIVOT (sum(value) FOR kind IN ('audio', 'video'))
+ORDER BY id
+```
+
+`IN` の値は定数式で、`ON` のカラムの型へ変換する。`IN` の値に `NULL` を含めると、`ON` のカラムが `NULL` の行も集計する。`USING` には集計関数を書く。`GROUP BY` を省略した場合は、`ON` のカラムと集計の引数で使わないカラムでグループ化する。`FROM` のテーブル節では `GROUP BY` を書けないため、常にこの暗黙のグループ化を使う。
+
+出力カラムはグループのカラム、ピボット列の順になる。ピボット列の名前は、`IN` の値の別名があればその名前、なければ値そのものを使う。集計が 1 つで別名がなければ値の名前だけにし、複数の集計や集計の別名がある場合は `値_集計` の形にする。例えば `IN ('audio')` と `USING sum(value) AS total` なら `audio_total` になる。出力名が衝突する場合は `_1`、`_2` のように連番を付ける。
+
+`ON` に指定できるカラムは 1 つで、`IN` は必須である。`USING` を省略した簡易 `PIVOT`、`IN` なしの自動列検出、複数の `ON` / `FOR` カラムは未対応である。
+
+## FROM のない SELECT と VALUES
+
+テーブルを読まない `SELECT` と `VALUES` を書ける。
+
+```sql
+SELECT 1 + 1 AS two;
+SELECT 1 AS x WHERE false;
+SELECT count(*) AS n;
+VALUES (1, 'a'), (2, 'b');
+```
+
+`FROM` のない `SELECT` は 0 カラム 1 行の入力を対象にする。`WHERE`、`GROUP BY`、`HAVING`、`QUALIFY`、ウィンドウ関数、`ORDER BY`、`LIMIT`、`OFFSET`、`DISTINCT`、スカラーサブクエリ、`EXISTS` を使える。`SELECT *` は `FROM` がないため束縛エラーになる。
+
+`VALUES` は文としても `FROM` のテーブル因子としても書ける。出力カラム名は、別名がなければ `col0`、`col1` になり、`FROM (VALUES ...) AS t(x, y)` のように列別名を付けられる。行ごとにカラムの型が異なる場合は共通型へそろえる。`VALUES` の後ろには `ORDER BY` と `LIMIT` と `OFFSET` を書けるが、`WHERE` は書けない。`VALUES` は集合演算と CTE でも使える。
+
+`FROM` のない `SELECT` と `VALUES` はテーブルを読まないため、DuckDB-Wasm との比較では `iceberg_scan` に置き換えず、そのまま実行する。テーブルと `VALUES` を混ぜたクエリでは、テーブルの `FROM` だけを `iceberg_scan` に置き換える。
 
 ## 結果
 
@@ -779,6 +831,8 @@ ORDER BY empid, month
 - 結果は `QueryResult` としてすべてメモリに載せる
 - `LIMIT` は、並び替えや集計、フィルタ、重複の除去がない経路ではスキャンへ押し下げる。単一テーブルのストリーミング実行では、フィルタや重複の除去があっても `LIMIT` に達した時点で残りのデータファイルを読むのをやめる。並び替え、集計、ウィンドウ関数、集合演算がある場合や、複数テーブルのクエリでは、`LIMIT` が小さくても対象のファイルを読み切る
 - `UNPIVOT` は `ON` のカラムごとに元の入力を読み、`UNION ALL` で連結する
+- `PIVOT` は `IN` の値ごとに `FILTER` 付きの集計を作り、1 回のスキャンで実行する
+- 分位点のウィンドウ関数は、パーティションごとに値の順位を圧縮して Fenwick 木で件数を管理し、フレームの移動に合わせて追加と削除を行う
 - 相関サブクエリは外側の行ごとに実行する。外側の行数が多いと遅くなる
 - SQL の入力は 1 MiB 以下、トークンは 100,000 個以下、式の入れ子は 128 段以下、単項演算子は 64 個以下
 - `LIMIT` と `OFFSET` には 0 以上の整数リテラルだけを指定できる

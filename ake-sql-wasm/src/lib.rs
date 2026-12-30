@@ -107,6 +107,14 @@ fn collect_table_factor_names(
                 push_table_name(names, seen, &table.name.value);
             }
         }
+        TableFactor::SingleRow { .. } => {}
+        TableFactor::Values { rows, .. } => {
+            for row in rows {
+                for expr in row {
+                    collect_expr_table_names(expr, cte_names, names, seen);
+                }
+            }
+        }
         TableFactor::Subquery { select, .. } => {
             collect_select_table_names(select, cte_names, names, seen);
         }
@@ -115,6 +123,24 @@ fn collect_table_factor_names(
         }
         TableFactor::Unnest { expression, .. } => {
             collect_expr_table_names(expression, cte_names, names, seen);
+        }
+        TableFactor::Pivot {
+            source,
+            values,
+            aggregates,
+            group_by,
+            ..
+        } => {
+            collect_table_factor_names(source, cte_names, names, seen);
+            for value in values {
+                collect_expr_table_names(&value.expr, cte_names, names, seen);
+            }
+            for aggregate in aggregates {
+                collect_expr_table_names(&aggregate.expr, cte_names, names, seen);
+            }
+            for expr in group_by {
+                collect_expr_table_names(expr, cte_names, names, seen);
+            }
         }
     }
 }
@@ -308,8 +334,28 @@ fn table_factor_contains_subquery(factor: &TableFactor) -> bool {
     match factor {
         TableFactor::Subquery { .. } => true,
         TableFactor::Table(_) => false,
+        TableFactor::SingleRow { .. } => false,
+        TableFactor::Values { rows, .. } => rows
+            .iter()
+            .any(|row| row.iter().any(expr_contains_subquery)),
         TableFactor::Unpivot { source, .. } => table_factor_contains_subquery(source),
         TableFactor::Unnest { expression, .. } => expr_contains_subquery(expression),
+        TableFactor::Pivot {
+            source,
+            values,
+            aggregates,
+            group_by,
+            ..
+        } => {
+            table_factor_contains_subquery(source)
+                || values
+                    .iter()
+                    .any(|value| expr_contains_subquery(&value.expr))
+                || aggregates
+                    .iter()
+                    .any(|aggregate| expr_contains_subquery(&aggregate.expr))
+                || group_by.iter().any(expr_contains_subquery)
+        }
     }
 }
 
@@ -895,6 +941,8 @@ pub struct MultiTableQuery {
     scanners: BTreeMap<String, TableScanner>,
     /// テーブルごとの射影。
     projections: BTreeMap<String, Vec<usize>>,
+    /// すでに実行したかどうか。
+    executed: bool,
 }
 
 #[wasm_bindgen]
@@ -908,6 +956,7 @@ impl MultiTableQuery {
             plan: request.plan,
             scanners: request.scanners,
             projections: request.projections,
+            executed: false,
         })
     }
 
@@ -953,9 +1002,10 @@ impl MultiTableQuery {
 
     /// スキャンしたバッチを実行し、結果を返す。
     pub fn execute(&mut self) -> Result<SqlResult, JsError> {
-        if self.scanners.is_empty() {
+        if self.executed {
             return Err(JsError::new("query has already been executed"));
         }
+        self.executed = true;
         let scanners = std::mem::take(&mut self.scanners);
         let projections = std::mem::take(&mut self.projections);
         let mut tables = BTreeMap::new();
@@ -1435,6 +1485,79 @@ mod tests {
             has_subquery("UNPIVOT (SELECT * FROM sales) ON jan INTO NAME month VALUE amount"),
             "派生テーブルの UNPIVOT はサブクエリを含む"
         );
+    }
+
+    #[test]
+    fn table_names_include_values_and_pivot_sources() {
+        // FROM のない SELECT と VALUES はテーブル名を持たない
+        assert!(
+            table_names("SELECT 1 AS one").is_empty(),
+            "FROM のない SELECT はテーブル名を持たない"
+        );
+        assert!(
+            table_names("SELECT * FROM (VALUES (1), (2)) AS t(x)").is_empty(),
+            "テーブル因子の VALUES はテーブル名を持たない"
+        );
+        // VALUES と PIVOT の中のサブクエリと元のテーブルは集める
+        assert_eq!(
+            table_names("SELECT * FROM (VALUES ((SELECT count(*) FROM events))) AS t(x)"),
+            vec![String::from("events")],
+            "VALUES の中のサブクエリのテーブル名"
+        );
+        assert_eq!(
+            table_names("PIVOT events ON kind IN ('audio') USING sum(value)"),
+            vec![String::from("events")],
+            "簡易 PIVOT の元のテーブル名"
+        );
+        assert_eq!(
+            table_names("SELECT * FROM events PIVOT (sum(value) FOR kind IN ('audio'))"),
+            vec![String::from("events")],
+            "テーブル節の PIVOT の元のテーブル名"
+        );
+    }
+
+    #[test]
+    fn subquery_detection_follows_values_and_pivot_sources() {
+        // FROM のない SELECT と VALUES と PIVOT のサブクエリ判定
+        assert!(
+            !has_subquery("SELECT 1"),
+            "FROM のない SELECT はサブクエリを含まない"
+        );
+        assert!(
+            has_subquery("SELECT (SELECT 1)"),
+            "FROM のない SELECT の中のサブクエリ"
+        );
+        assert!(
+            has_subquery("SELECT * FROM (VALUES ((SELECT 1))) AS t(x)"),
+            "VALUES の中のサブクエリ"
+        );
+        assert!(
+            !has_subquery("PIVOT events ON kind IN ('audio') USING sum(value)"),
+            "テーブルだけの PIVOT はサブクエリを含まない"
+        );
+        assert!(
+            has_subquery("PIVOT (SELECT * FROM events) ON kind IN ('audio') USING sum(value)"),
+            "派生テーブルの PIVOT はサブクエリを含む"
+        );
+    }
+
+    #[test]
+    fn multi_table_query_executes_without_tables() {
+        // テーブルを読まないクエリは 0 テーブルの複数テーブル経路で実行できる
+        let request = r#"{"sql":"SELECT 1 AS one","tables":[],"limits":{"maxRows":1000,"maxBytes":1048576,"maxPageBytes":1048576}}"#;
+        let json = RawJson::parse(request).expect("JSON を解析できる");
+        let parsed = super::parse_multi_request(json.value()).expect("クエリを組み立てられる");
+        let result = ake_sql::executor::execute_with_tables(
+            &parsed.plan,
+            ake_sql::executor::QueryInput::with_projections(
+                std::collections::BTreeMap::new(),
+                parsed.projections,
+            ),
+        )
+        .expect("テーブルなしで実行できる");
+        assert_eq!(result.row_count, 1, "1 行");
+        assert_eq!(result.columns[0].name, String::from("one"), "カラム名");
+        assert_eq!(result.columns[0].values, vec![Value::Int32(1)], "値");
     }
 
     #[test]

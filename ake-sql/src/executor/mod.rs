@@ -13,7 +13,7 @@ use core::cell::Cell;
 
 use hashbrown::HashSet;
 
-use crate::batch::Batch;
+use crate::batch::{Batch, Column};
 use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::plan::{
     BoundExpr, LogicalPlan, OutputColumn, QueryPlan, SetOperator, asof_join_condition,
@@ -134,8 +134,10 @@ impl QueryInput {
 /// `input` はスキャン層が用意した 1 つのテーブルの列指向バッチである。複数の
 /// テーブルを読む場合は [`execute_with_tables`] を使う。
 pub fn execute(plan: &QueryPlan, input: Vec<Batch>) -> Result<QueryResult, ExecError> {
-    let table = first_scan_table(&plan.plan)
-        .ok_or_else(|| ExecError::new(ExecErrorKind::InvalidPlan, "the plan has no scan node"))?;
+    let Some(table) = first_scan_table(&plan.plan) else {
+        // テーブルを読まないプランは入力なしで実行する。
+        return execute_with_tables(plan, QueryInput::new(BTreeMap::new()));
+    };
     execute_with_tables(plan, QueryInput::single(table, input))
 }
 
@@ -299,6 +301,7 @@ impl ExecContext {
 fn first_scan_table(plan: &LogicalPlan) -> Option<String> {
     match plan {
         LogicalPlan::Scan { table, .. } => Some(table.clone()),
+        LogicalPlan::Values { .. } => None,
         LogicalPlan::Join { left, right, .. } => {
             first_scan_table(left).or_else(|| first_scan_table(right))
         }
@@ -335,6 +338,7 @@ fn collect_scan_counts(plan: &LogicalPlan, counts: &mut BTreeMap<String, usize>)
         LogicalPlan::Scan { table, .. } => {
             *counts.entry(table.clone()).or_insert(0) += 1;
         }
+        LogicalPlan::Values { .. } => {}
         LogicalPlan::Join { left, right, .. } => {
             collect_scan_counts(left, counts);
             collect_scan_counts(right, counts);
@@ -377,6 +381,7 @@ pub(in crate::executor) fn collect_plan(
 fn plan_output_width(plan: &LogicalPlan) -> usize {
     match plan {
         LogicalPlan::Scan { columns, .. } => columns.len(),
+        LogicalPlan::Values { data_types, .. } => data_types.len(),
         LogicalPlan::Join { left, right, .. } => plan_output_width(left) + plan_output_width(right),
         LogicalPlan::SetOperation { left, .. } => plan_output_width(left),
         LogicalPlan::Subquery { input } => plan_output_width(input),
@@ -407,6 +412,7 @@ fn estimate_plan_rows(plan: &LogicalPlan, context: &ExecContext) -> Option<usize
                 .iter()
                 .try_fold(0_usize, |total, batch| total.checked_add(batch.num_rows))
         }
+        LogicalPlan::Values { rows, .. } => Some(rows.len()),
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Having { input, .. }
         | LogicalPlan::Project { input, .. }
@@ -496,6 +502,25 @@ pub(in crate::executor) fn eval_plan_into(
                 };
                 sink(context, batch)?;
             }
+            Ok(())
+        }
+        LogicalPlan::Values { rows, data_types } => {
+            // 行の式は空の行に対して評価する。カラム参照を持たないので、
+            // ここで評価した結果をそのまま 1 つのバッチにする。
+            let mut columns: Vec<Column> = data_types
+                .iter()
+                .map(|data_type| Column {
+                    data_type: *data_type,
+                    values: Vec::with_capacity(rows.len()),
+                })
+                .collect();
+            for row in rows {
+                for (index, expr) in row.iter().enumerate() {
+                    columns[index].values.push(eval_expr(expr, &[], context)?);
+                }
+            }
+            let batch = Batch::new(columns, rows.len())?;
+            sink(context, batch)?;
             Ok(())
         }
         LogicalPlan::Join {

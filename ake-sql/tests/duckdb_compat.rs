@@ -403,6 +403,12 @@ fn expressions_match_duckdb() {
             "SELECT id, value = 10 AS eq, value <> 10 AS ne, value < 20 AS lt, value >= 20 AS ge FROM events ORDER BY id",
             "SELECT id, flag AND value > 10 AS a, flag OR value > 20 AS o, NOT flag AS n FROM events ORDER BY id",
             "SELECT id, value IS NULL AS is_null, value IS NOT NULL AS not_null FROM events ORDER BY id",
+            "SELECT id, value IS DISTINCT FROM 10 AS distinct_from, value IS NOT DISTINCT FROM 10 AS not_distinct_from FROM events ORDER BY id",
+            "SELECT id, value IS DISTINCT FROM NULL AS distinct_from_null, NULL IS DISTINCT FROM NULL AS null_distinct FROM events ORDER BY id",
+            "SELECT id, CAST('NaN' AS DOUBLE) IS DISTINCT FROM CAST('NaN' AS DOUBLE) AS n FROM events ORDER BY id",
+            "SELECT id, [1, NULL] IS DISTINCT FROM [1, NULL] AS l FROM events ORDER BY id",
+            "SELECT id, 1 IS DISTINCT FROM 1.0 AS t FROM events ORDER BY id",
+            "SELECT id, true IS DISTINCT FROM false = false AS p FROM events ORDER BY id",
             "SELECT id, value IN (10, 30) AS in_list, value NOT IN (10, 30) AS not_in FROM events ORDER BY id",
             "SELECT id, value BETWEEN 10 AND 20 AS bt FROM events ORDER BY id",
             "SELECT id, CASE WHEN value IS NULL THEN 'missing' WHEN value > 20 THEN 'high' ELSE 'low' END AS label FROM events ORDER BY id",
@@ -434,6 +440,10 @@ fn expressions_match_duckdb() {
             "SELECT id, CAST(TRUE AS VARCHAR) AS s FROM events ORDER BY id",
             "SELECT id, CAST(123 AS VARCHAR) AS s FROM events ORDER BY id",
             "SELECT id, payload ->> '$.signaling' AS s FROM events ORDER BY id",
+            "SELECT string_agg(kind, ',') AS kinds FROM events",
+            "SELECT string_agg(kind, NULL) AS kinds FROM events",
+            "SELECT string_agg(kind, ',') FILTER (WHERE value > 10) AS kinds FROM events",
+            "SELECT id, string_agg(kind, ',') OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS kinds FROM events ORDER BY id",
         ],
     );
 }
@@ -634,6 +644,19 @@ fn windows_match_duckdb() {
             "SELECT id, value FROM events WHERE id IN (1, 2, 3) QUALIFY row_number() OVER (ORDER BY id) <= 2 ORDER BY id",
             "SELECT id, value, row_number() OVER (ORDER BY value) AS r FROM events ORDER BY id",
             "SELECT id, sum(value) OVER (ORDER BY kind, id) AS s FROM events ORDER BY id",
+            "SELECT id, median(value) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m FROM events ORDER BY id",
+            "SELECT id, quantile_cont(value, 0.5) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS q FROM events ORDER BY id",
+            "SELECT id, quantile_disc(value, 0.5) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS q FROM events ORDER BY id",
+            "SELECT id, median(value) OVER (PARTITION BY kind ORDER BY id) AS m FROM events ORDER BY id",
+            "SELECT id, quantile_cont(value, 0.25) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS q FROM events ORDER BY id",
+            "SELECT id, median(value) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS m FROM events ORDER BY id",
+            "SELECT id, quantile_cont(value, 0.5) OVER () AS q FROM events ORDER BY id",
+            "SELECT id, quantile_disc(value, -0.5) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS q FROM events ORDER BY id",
+            "SELECT id, median(value) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS m FROM events ORDER BY id",
+            "SELECT id, quantile_cont(value, 0.5) OVER (ORDER BY value NULLS FIRST ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS q FROM events ORDER BY id",
+            "SELECT id, quantile_disc(score, 0.5) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS q FROM events ORDER BY id",
+            "SELECT id, median(value) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS m FROM events ORDER BY id",
+            "SELECT id, quantile_cont(value, 0.5) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) AS q FROM events ORDER BY id",
         ],
     );
 }
@@ -737,6 +760,54 @@ fn syntax_extensions_match_duckdb() {
             "SELECT DISTINCT ON (kind) id, kind FROM events ORDER BY kind, id DESC",
             "SELECT id FROM events QUALIFY row_number() OVER (PARTITION BY kind ORDER BY id) = 1 ORDER BY id",
             "SELECT kind, count(*) AS n FROM events GROUP BY ALL HAVING count(*) > 1 ORDER BY kind",
+            "PIVOT events ON kind IN ('audio', 'video') USING sum(value) GROUP BY id ORDER BY id",
+            "SELECT * FROM (SELECT id, kind, value FROM events) AS e PIVOT (sum(value) FOR kind IN ('audio', 'video')) ORDER BY id",
+            "PIVOT events ON kind IN ('audio', 'video') USING sum(value) AS total, count(value) AS n GROUP BY id ORDER BY id",
+            "PIVOT events ON kind IN ('audio' AS a, 'video' AS v) USING sum(value) GROUP BY id ORDER BY id",
+            "PIVOT events ON kind IN ('audio', 'video') USING count(*) GROUP BY id ORDER BY id",
+            "PIVOT (SELECT id, CASE WHEN value IS NULL THEN NULL ELSE kind END AS kind, value FROM events) ON kind IN (NULL, 'audio') USING count(*) GROUP BY id ORDER BY id",
+            "PIVOT events ON kind IN ('audio', 'video') USING sum(value) GROUP BY id ORDER BY id DESC LIMIT 2",
+            "SELECT p.id, p.audio FROM events PIVOT (sum(value) FOR kind IN ('audio', 'video')) AS p ORDER BY p.id",
+            "SELECT * FROM (SELECT id, kind, value FROM events) AS e PIVOT (sum(value) AS total, count(value) AS n FOR kind IN ('audio', 'video')) ORDER BY id",
+        ],
+    );
+}
+
+#[test]
+fn fromless_select_and_values_match_duckdb() {
+    // FROM のない SELECT と VALUES は DuckDB と同じ結果になる
+    duckdb::assert_queries_match(
+        &[],
+        &[
+            "SELECT 1 AS one",
+            "SELECT 1 + 1 AS two, lower('ABC') AS low",
+            "SELECT 1 AS x WHERE false",
+            "SELECT count(*) AS n",
+            "SELECT count(*) AS n WHERE false",
+            "SELECT row_number() OVER () AS rn, sum(1) OVER () AS s",
+            "SELECT DISTINCT 1 AS x",
+            "SELECT 1 AS x ORDER BY 1 LIMIT 1",
+            "SELECT (SELECT 1 + 2) AS v",
+            "SELECT EXISTS (SELECT 1) AS e",
+            "VALUES (1, 'a'), (2, 'b')",
+            "VALUES (1), (2) ORDER BY 1 DESC",
+            "VALUES (1) UNION SELECT 2 ORDER BY 1",
+            "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(x, y) ORDER BY x",
+            "SELECT x, y FROM (VALUES (1, 'a')) AS t(x, y)",
+            "SELECT * FROM (VALUES (1))",
+            "WITH v AS (VALUES (1), (2)) SELECT * FROM v ORDER BY col0",
+            "SELECT * FROM (VALUES (1)) AS t(x) JOIN (VALUES (1)) AS u(y) ON t.x = u.y",
+            "VALUES (NULL), (1)",
+        ],
+    );
+
+    // テーブルと VALUES の混在クエリも一致する
+    let events = events_table();
+    duckdb::assert_queries_match(
+        &[events],
+        &[
+            "SELECT events.id, t.x FROM events JOIN (VALUES (1), (2)) AS t(x) ON events.id = t.x ORDER BY events.id",
+            "SELECT events.id, t.x FROM events, (VALUES (1), (2)) AS t(x) WHERE events.id = t.x ORDER BY events.id",
         ],
     );
 }

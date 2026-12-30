@@ -1149,12 +1149,62 @@ async function currentTimeScenario(): Promise<Readonly<Record<string, unknown>>>
   }
 }
 
+/** FROM のない SELECT と VALUES のシナリオ */
+async function fromlessScenario(): Promise<Readonly<Record<string, unknown>>> {
+  const directory = `sql-fromless-${crypto.randomUUID()}`;
+  const store = await Store.open({
+    directory,
+    compaction: { automatic: false },
+  });
+  const duckdb = new DuckDbIceberg();
+  try {
+    await duckdb.open();
+    const queries: readonly QueryPair[] = [
+      { ake: "SELECT 1 AS one", duckdb: "SELECT 1 AS one" },
+      {
+        ake: "SELECT 1 + 1 AS two, lower('ABC') AS low",
+        duckdb: "SELECT 1 + 1 AS two, lower('ABC') AS low",
+      },
+      { ake: "SELECT 1 AS x WHERE false", duckdb: "SELECT 1 AS x WHERE false" },
+      { ake: "SELECT count(*) AS n", duckdb: "SELECT count(*) AS n" },
+      {
+        ake: "SELECT count(*) AS n WHERE false",
+        duckdb: "SELECT count(*) AS n WHERE false",
+      },
+      {
+        ake: "SELECT row_number() OVER () AS rn, sum(1) OVER () AS s",
+        duckdb: "SELECT row_number() OVER () AS rn, sum(1) OVER () AS s",
+      },
+      { ake: "VALUES (1, 'a'), (2, 'b')", duckdb: "VALUES (1, 'a'), (2, 'b')" },
+      {
+        ake: "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(x, y) ORDER BY x",
+        duckdb: "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(x, y) ORDER BY x",
+      },
+      {
+        ake: "WITH v AS (VALUES (1), (2)) SELECT * FROM v ORDER BY col0",
+        duckdb: "WITH v AS (VALUES (1), (2)) SELECT * FROM v ORDER BY col0",
+      },
+      {
+        ake: "SELECT * FROM (VALUES (1)) AS t(x) JOIN (VALUES (1)) AS u(y) ON t.x = u.y",
+        duckdb: "SELECT * FROM (VALUES (1)) AS t(x) JOIN (VALUES (1)) AS u(y) ON t.x = u.y",
+      },
+    ];
+    const compared = await compareQueries(store, duckdb, queries);
+    return { compared };
+  } finally {
+    await duckdb.close().catch(() => {});
+    await store.close().catch(() => {});
+    await Store.destroy(directory).catch(() => {});
+  }
+}
+
 /** すべてのシナリオを実行する */
 async function runAll(): Promise<readonly SqlScenarioResult[]> {
   return [
     await runScenario("basic", basicScenario),
     await runScenario("timestamp", timestampScenario),
     await runScenario("currentTime", currentTimeScenario),
+    await runScenario("fromless", fromlessScenario),
   ];
 }
 

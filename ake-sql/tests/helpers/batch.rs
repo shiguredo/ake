@@ -260,6 +260,7 @@ fn has_orderless_window(plan: &LogicalPlan) -> bool {
             windows.iter().any(|window| window.order_by.is_empty()) || has_orderless_window(input)
         }
         LogicalPlan::Scan { .. } => false,
+        LogicalPlan::Values { .. } => false,
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Having { input, .. }

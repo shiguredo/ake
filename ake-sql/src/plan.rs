@@ -718,6 +718,13 @@ pub enum LogicalPlan {
         /// スキャン層が読むファイルを絞るときに使う。実行時には使わない。
         row_limit: Option<usize>,
     },
+    /// テーブルを読まない行の入力。
+    Values {
+        /// 行の式。各行は同じ数の式を持つ。
+        rows: Vec<Vec<BoundExpr>>,
+        /// カラムの型。
+        data_types: Vec<Type>,
+    },
     /// 2 つの入力を結合する。
     Join {
         /// 左の入力。
@@ -888,6 +895,13 @@ pub struct QueryPlan {
 pub fn collect_subquery_plans<'a>(plan: &'a LogicalPlan, plans: &mut Vec<&'a QueryPlan>) {
     match plan {
         LogicalPlan::Scan { .. } => {}
+        LogicalPlan::Values { rows, .. } => {
+            for row in rows {
+                for expr in row {
+                    collect_expr_subquery_plans(expr, plans);
+                }
+            }
+        }
         LogicalPlan::Join {
             left,
             right,
@@ -1052,6 +1066,9 @@ pub fn plan_contains_outer_column(plan: &LogicalPlan) -> bool {
         LogicalPlan::Scan { predicate, .. } => {
             predicate.as_ref().is_some_and(expr_contains_outer_column)
         }
+        LogicalPlan::Values { rows, .. } => rows
+            .iter()
+            .any(|row| row.iter().any(expr_contains_outer_column)),
         LogicalPlan::Join {
             left,
             right,

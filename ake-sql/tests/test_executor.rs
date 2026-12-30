@@ -504,6 +504,58 @@ fn aggregates_on_empty_input() {
 }
 
 #[test]
+fn string_agg_concatenates_non_null_values() {
+    // 非 NULL の値を区切り文字で連結し、値がなければ NULL を返す
+    let result = run("SELECT string_agg(kind, ',') FROM events");
+    assert_eq!(result.columns[0].data_type, Type::Varchar, "結果型");
+    assert_column(
+        &result,
+        0,
+        &[Value::Varchar(String::from("audio,audio,video,video"))],
+    );
+
+    // NULL の値は無視する
+    let result =
+        run("SELECT string_agg(CASE WHEN value IS NULL THEN NULL ELSE kind END, ',') FROM events");
+    assert_column(
+        &result,
+        0,
+        &[Value::Varchar(String::from("audio,audio,video"))],
+    );
+
+    // 数値は VARCHAR へ変換して連結する
+    let result = run("SELECT string_agg(value, ',') FROM events");
+    assert_column(&result, 0, &[Value::Varchar(String::from("10,20,30"))]);
+
+    // 区切り文字が NULL なら結果は NULL になる
+    let result = run("SELECT string_agg(kind, NULL) FROM events");
+    assert_column(&result, 0, &[Value::Null]);
+
+    // 対象の行がなければ NULL を返す
+    let result = run("SELECT string_agg(kind, ',') FILTER (WHERE id = 999) FROM events");
+    assert_column(&result, 0, &[Value::Null]);
+
+    // DISTINCT と FILTER とウィンドウ関数を併用できる
+    let result = run("SELECT string_agg(DISTINCT kind, ',') FROM events");
+    assert_column(&result, 0, &[Value::Varchar(String::from("audio,video"))]);
+    let result = run("SELECT string_agg(kind, ',') FILTER (WHERE value > 10) FROM events");
+    assert_column(&result, 0, &[Value::Varchar(String::from("audio,video"))]);
+    let result = run(
+        "SELECT id, string_agg(kind, ',') OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS kinds FROM events ORDER BY id",
+    );
+    assert_column(
+        &result,
+        1,
+        &[
+            Value::Varchar(String::from("audio")),
+            Value::Varchar(String::from("audio,audio")),
+            Value::Varchar(String::from("audio,video")),
+            Value::Varchar(String::from("video,video")),
+        ],
+    );
+}
+
+#[test]
 fn groups_by_column() {
     // カラムごとの集計
     let result = run(

@@ -56,4 +56,9 @@ test("Store.query() の結果が DuckDB-Wasm と一致する", async ({ page }) 
     true,
     `currentTime のシナリオが失敗した: error=${currentTime.error ?? ""}`,
   );
+
+  const fromless = results.find((result) => result.name === "fromless");
+  assert.ok(fromless !== undefined, "fromless のシナリオがある");
+  assert.equal(fromless.ok, true, `fromless のシナリオが失敗した: error=${fromless.error ?? ""}`);
+  assert.equal(fromless.details["compared"], 10, "比較したクエリの数");
 });

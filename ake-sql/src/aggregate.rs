@@ -29,6 +29,8 @@ pub enum AggregateFunction {
     QuantileCont,
     /// 補間なしの分位点。
     QuantileDisc,
+    /// 文字列の連結。
+    StringAgg,
 }
 
 impl AggregateFunction {
@@ -66,6 +68,8 @@ impl AggregateFunction {
             || name.eq_ignore_ascii_case("quantile")
         {
             Some(Self::QuantileDisc)
+        } else if name.eq_ignore_ascii_case("string_agg") {
+            Some(Self::StringAgg)
         } else {
             None
         }
@@ -84,6 +88,7 @@ impl AggregateFunction {
             Self::Median => "median",
             Self::QuantileCont => "quantile_cont",
             Self::QuantileDisc => "quantile_disc",
+            Self::StringAgg => "string_agg",
         }
     }
 
@@ -93,7 +98,11 @@ impl AggregateFunction {
     /// 別に判定する。
     pub fn argument_count(self) -> usize {
         match self {
-            Self::ArgMax | Self::ArgMin | Self::QuantileCont | Self::QuantileDisc => 2,
+            Self::ArgMax
+            | Self::ArgMin
+            | Self::QuantileCont
+            | Self::QuantileDisc
+            | Self::StringAgg => 2,
             Self::Count | Self::Sum | Self::Min | Self::Max | Self::Avg | Self::Median => 1,
         }
     }
@@ -227,6 +236,16 @@ impl AggregateFunction {
                         ty: other,
                     }),
                 }
+            }
+            Self::StringAgg => {
+                let separator = arguments[1];
+                if !matches!(separator, Type::Varchar | Type::Null) {
+                    return Err(TypeError::UnsupportedAggregateArgument {
+                        function: self.name(),
+                        ty: separator,
+                    });
+                }
+                Ok(Type::Varchar)
             }
         }
     }

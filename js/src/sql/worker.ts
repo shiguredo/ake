@@ -247,11 +247,9 @@ async function runQuery(message: Extract<SqlMainMessage, { type: "query" }>): Pr
     await ensureWasm(message.wasmUrl);
     const tableNames = queryTableNames(message.sql);
     const [onlyTable] = tableNames;
-    if (onlyTable === undefined) {
-      throw new Error("the query has no table");
-    }
     if (
       tableNames.length === 1 &&
+      onlyTable !== undefined &&
       !queryHasJoin(message.sql) &&
       !queryHasSubquery(message.sql) &&
       !queryHasCte(message.sql)

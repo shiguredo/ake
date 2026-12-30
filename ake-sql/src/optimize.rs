@@ -155,6 +155,25 @@ impl Optimizer {
                     remap,
                 )
             }
+            LogicalPlan::Values { rows, data_types } => {
+                // テーブルを読まない葉なので、射影と枝刈りの対象にしない。
+                // 行の式に含まれるサブクエリだけを最適化する。
+                let new_rows = rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|expression| self.optimize_expr(expression, &[]))
+                            .collect()
+                    })
+                    .collect();
+                (
+                    LogicalPlan::Values {
+                        rows: new_rows,
+                        data_types: data_types.clone(),
+                    },
+                    (0..data_types.len()).collect(),
+                )
+            }
             LogicalPlan::Filter { input, predicate } => {
                 // INNER JOIN と CROSS JOIN では、片側だけを参照する条件を結合の入力へ
                 // 押し下げる。結合前に行を減らせるため、メモリと計算量の両方が減る。
@@ -862,6 +881,7 @@ impl Optimizer {
 fn plan_output_width(plan: &LogicalPlan) -> usize {
     match plan {
         LogicalPlan::Scan { columns, .. } => columns.len(),
+        LogicalPlan::Values { data_types, .. } => data_types.len(),
         LogicalPlan::Join { left, right, .. } => plan_output_width(left) + plan_output_width(right),
         LogicalPlan::SetOperation { left, .. } => plan_output_width(left),
         LogicalPlan::Filter { input, .. }
@@ -1004,6 +1024,13 @@ fn collect_subquery_outer_columns(plan: &LogicalPlan, target_level: usize, requi
         LogicalPlan::Scan { predicate, .. } => {
             if let Some(predicate) = predicate {
                 collect_expr_outer_columns(predicate, target_level, required);
+            }
+        }
+        LogicalPlan::Values { rows, .. } => {
+            for row in rows {
+                for expression in row {
+                    collect_expr_outer_columns(expression, target_level, required);
+                }
             }
         }
         LogicalPlan::Join {
@@ -1429,6 +1456,7 @@ mod tests {
     fn scan_columns(plan: &LogicalPlan) -> &[usize] {
         match plan {
             LogicalPlan::Scan { columns, .. } => columns,
+            LogicalPlan::Values { .. } => panic!("VALUES を含むプランは枝刈りしない"),
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Having { input, .. }
