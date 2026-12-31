@@ -57,6 +57,7 @@ impl StreamingQuery {
             input: QueryInput::new(BTreeMap::new()),
             remaining: BTreeMap::new(),
             subqueries: BTreeMap::new(),
+            subquery_correlations: BTreeMap::new(),
             outer_rows: Vec::new(),
             retain_tables: false,
         };

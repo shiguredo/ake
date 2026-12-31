@@ -11,6 +11,7 @@ use crate::plan::QueryPlan;
 use crate::value::Value;
 
 use super::expression::ValueKey;
+use super::row::RowRef;
 use super::{BatchSink, ExecContext, eval_plan_into, scan_counts};
 
 /// 相関サブクエリのプランを、外側の行を渡して評価し、出力バッチをコールバックへ渡す。
@@ -19,13 +20,15 @@ use super::{BatchSink, ExecContext, eval_plan_into, scan_counts};
 /// 数え直し、終わったら元に戻す。
 fn eval_correlated_plan_into(
     plan: &QueryPlan,
-    row: &[Value],
+    row: RowRef<'_>,
     context: &mut ExecContext,
     sink: BatchSink<'_>,
     stop: &Cell<bool>,
 ) -> Result<(), ExecError> {
+    // 外側の行は、サブクエリを評価している間ずっと参照されるため、値を複写して持つ
+    let outer_row = row.to_vec()?;
     let saved_remaining = core::mem::replace(&mut context.remaining, scan_counts(&plan.plan));
-    context.outer_rows.push(row.to_vec());
+    context.outer_rows.push(outer_row);
     let result = eval_plan_into(&plan.plan, context, sink, stop);
     context.outer_rows.pop();
     context.remaining = saved_remaining;
@@ -36,7 +39,7 @@ fn eval_correlated_plan_into(
 pub(super) fn eval_scalar_subquery(
     plan: &QueryPlan,
     correlated: bool,
-    row: &[Value],
+    row: RowRef<'_>,
     context: &mut ExecContext,
 ) -> Result<Value, ExecError> {
     let mut value = Value::Null;
@@ -75,7 +78,7 @@ pub(super) fn eval_scalar_subquery(
 pub(super) fn eval_in_subquery_set(
     plan: &QueryPlan,
     correlated: bool,
-    row: &[Value],
+    row: RowRef<'_>,
     context: &mut ExecContext,
 ) -> Result<(HashSet<ValueKey>, bool), ExecError> {
     let mut values = HashSet::new();
@@ -111,7 +114,7 @@ pub(super) fn eval_in_subquery_set(
 pub(super) fn eval_exists_subquery(
     plan: &QueryPlan,
     correlated: bool,
-    row: &[Value],
+    row: RowRef<'_>,
     context: &mut ExecContext,
 ) -> Result<bool, ExecError> {
     let mut found = false;

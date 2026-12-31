@@ -22,6 +22,7 @@ use super::expression::{
     ValueKey, compare_non_null_values, eval_expr, value_to_f64, value_to_i128,
 };
 use super::ops::BatchBuilder;
+use super::row::{RowKeyRef, RowRef};
 use super::{BatchSink, ExecContext, OUTPUT_BATCH_ROWS, eval_plan_into};
 
 /// 集計の入力を 1 バッチずつ処理する。
@@ -33,40 +34,52 @@ pub(super) fn aggregate_update(
     groups: &mut HashMap<ValueKey, Vec<AggregateState>>,
     initial_states: &[AggregateState],
 ) -> Result<(), ExecError> {
+    // グループのキーと集計の引数は、行ごとに確保し直さずに使い回す
+    let mut key_values = Vec::new();
+    let mut arguments = Vec::new();
     for index in 0..batch.num_rows {
-        let row = batch.row(index)?;
-        let mut key_values = Vec::new();
+        let row = RowRef::of(batch, index)?;
+        key_values.clear();
         for expression in group_by {
-            key_values.push(eval_expr(expression, &row, context)?);
+            key_values.push(eval_expr(expression, row, context)?);
         }
-        let states = groups
-            .entry(ValueKey(key_values))
-            .or_insert_with(|| initial_states.to_vec());
+        // 既にあるグループは、キーを複写せずに検索する。新しいグループのときだけ、
+        // キーの値を表へ移す
+        let states = match groups.get_mut(&RowKeyRef(RowRef::Values(&key_values))) {
+            Some(states) => states,
+            None => groups
+                .entry(ValueKey(core::mem::take(&mut key_values)))
+                .or_insert_with(|| initial_states.to_vec()),
+        };
         for (state, call) in states.iter_mut().zip(aggregates.iter()) {
             if let Some(filter) = &call.filter {
-                let passes = matches!(eval_expr(filter, &row, context)?, Value::Boolean(true));
+                let passes = matches!(eval_expr(filter, row, context)?, Value::Boolean(true));
                 if !passes {
                     continue;
                 }
             }
-            update_aggregate_state(state, call, &row, context)?;
+            update_aggregate_state(state, call, row, context, &mut arguments)?;
         }
     }
     Ok(())
 }
 
 /// 集計の引数を評価して状態を更新する。
+///
+/// `arguments` は引数の値を入れる作業用の領域である。呼び出しのたびに空にしてから
+/// 使うため、中身を引き継がない。行ごとに確保し直さないよう、呼び出し側が使い回す。
 pub(super) fn update_aggregate_state(
     state: &mut AggregateState,
     call: &AggregateCall,
-    row: &[Value],
+    row: RowRef<'_>,
     context: &mut ExecContext,
+    arguments: &mut Vec<Value>,
 ) -> Result<(), ExecError> {
-    let mut values = Vec::new();
+    arguments.clear();
     for argument in &call.arguments {
-        values.push(eval_expr(argument, row, context)?);
+        arguments.push(eval_expr(argument, row, context)?);
     }
-    state.update(&values)
+    state.update(arguments)
 }
 
 /// 集計の結果を出力する。

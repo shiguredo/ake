@@ -567,3 +567,299 @@ fn prop_batch_splits_preserve_execution_results() -> noprop::TestResult {
     }
     Ok(())
 }
+
+/// 射影の出力カラム 1 つ分の式。
+#[derive(Debug, Clone, Copy)]
+enum ProjectionItem {
+    /// カラムの参照そのもの。
+    Column(usize),
+    /// カラムが NULL かどうか。行ごとに評価する式の代表として使う。
+    IsNull(usize),
+}
+
+/// 射影の結果が、入力の行から直接求めた値と一致することを確かめる。
+///
+/// 射影は、カラムの参照そのものである式を行ごとに評価せず、入力のカラムを出力へ移す。
+/// 同じカラムを複数回選んだ場合や、行ごとに評価する式と混ざった場合でも、行ごとに
+/// 評価した場合と同じ値が、入力と同じ行の順で並ぶことを確かめる。期待値は実行器を
+/// 使わずに入力の行から求めるため、実行の経路どうしを比べるだけでは見つからない、
+/// すべての経路に共通する誤りも検出できる。
+#[test]
+fn prop_projection_matches_input_rows() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("AKE_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+
+    // 以下の計数は、対象の領域に実際に到達して検証できたことを確かめるためのものである
+    let repeated_columns = Counter::new(0usize);
+    let column_only_projections = Counter::new(0usize);
+    let mixed_projections = Counter::new(0usize);
+    let streaming_queries = Counter::new(0usize);
+
+    runner.run(512, |ctx| {
+        let schema = sample_schema(ctx);
+        let rows = sample_rows(ctx, &schema);
+        let column_count = schema.columns.len();
+        let data_types: Vec<Type> = schema
+            .columns
+            .iter()
+            .map(|column| column.data_type)
+            .collect();
+
+        // 出力カラムを、重複を許して入力のカラムから選ぶ。並びも入力の順とは限らない
+        let item_count = noprop::sample_usize_in(ctx, 1..=6);
+        let items: Vec<ProjectionItem> = (0..item_count)
+            .map(|_| {
+                let column = noprop::sample_usize_in(ctx, 0..column_count);
+                if noprop::sample_weighted_index(ctx, &[3, 1]) == 0 {
+                    ProjectionItem::Column(column)
+                } else {
+                    ProjectionItem::IsNull(column)
+                }
+            })
+            .collect();
+
+        // 同じカラムを複数回選ぶと出力カラムの名前が重なるため、別名を付ける
+        let mut sql = String::from("SELECT ");
+        for (position, item) in items.iter().enumerate() {
+            if position > 0 {
+                sql.push_str(", ");
+            }
+            match item {
+                ProjectionItem::Column(column) => write!(sql, "c{column} AS o{position}"),
+                ProjectionItem::IsNull(column) => write!(sql, "c{column} IS NULL AS o{position}"),
+            }
+            .expect("String への書き込みは失敗しない");
+        }
+        sql.push_str(" FROM t");
+        let statement = parse(&sql).expect("生成した SQL は解析できる");
+        let plan = bind(&schema, &statement).expect("生成した SQL は束縛できる");
+
+        // 期待値は、実行器を使わずに入力の行から求める
+        let expected: Vec<Vec<Value>> = items
+            .iter()
+            .map(|item| {
+                rows.iter()
+                    .map(|row| match item {
+                        ProjectionItem::Column(column) => row[*column].clone(),
+                        ProjectionItem::IsNull(column) => {
+                            Value::Boolean(row[*column] == Value::Null)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let assert_expected = |result: &QueryResult, path: &str| {
+            assert_eq!(
+                result.row_count,
+                rows.len(),
+                "{path}: 行数が入力と一致する\nSQL: {sql}"
+            );
+            let actual: Vec<&Vec<Value>> =
+                result.columns.iter().map(|column| &column.values).collect();
+            let expected: Vec<&Vec<Value>> = expected.iter().collect();
+            assert_eq!(
+                actual, expected,
+                "{path}: 射影の結果が入力の行から求めた値と一致する\nSQL: {sql}"
+            );
+        };
+
+        // 最適化する前のプランを、1 バッチの入力で実行する
+        let batch =
+            Batch::from_rows(rows.clone(), &data_types).expect("生成した行はスキーマに一致する");
+        let result = execute(&plan, vec![batch]).expect("射影を実行できる");
+        assert_expected(&result, "1 バッチの実行");
+
+        // 最適化したプランを、複数のバッチに分けた入力でストリーミング実行する
+        if is_streamable_plan(&plan.plan) {
+            let optimized = optimize_plan(&plan);
+            let projection = optimized
+                .table_projections
+                .get("t")
+                .expect("ストリーミング対象のテーブルには投影がある")
+                .clone();
+            let mut query = StreamingQuery::new(&optimized.plan, projection.clone())
+                .expect("ストリーミングを作れる");
+            for batch in sample_split_batches(ctx, &rows, &data_types) {
+                // スキャン層と同じように、最適化したプランが読むカラムだけを射影する
+                let projected = batch
+                    .select_columns(&projection)
+                    .expect("スキャンのカラムを射影できる");
+                query.push(projected).expect("バッチを追加できる");
+            }
+            let result = query.finish().expect("射影をストリーミング実行できる");
+            assert_expected(&result, "ストリーミング実行");
+            streaming_queries.set(streaming_queries.get() + 1);
+        }
+
+        // カラムの参照として 2 回以上選ばれたカラムがあるかどうかを数える
+        let direct: Vec<usize> = items
+            .iter()
+            .filter_map(|item| match item {
+                ProjectionItem::Column(column) => Some(*column),
+                ProjectionItem::IsNull(_) => None,
+            })
+            .collect();
+        let repeated = direct
+            .iter()
+            .enumerate()
+            .any(|(position, column)| direct[position + 1..].contains(column));
+        // 空の入力ではカラムの値を移す処理を確かめられないため、行がある場合だけ数える
+        if !rows.is_empty() {
+            if repeated {
+                repeated_columns.set(repeated_columns.get() + 1);
+            }
+            if direct.len() == items.len() {
+                column_only_projections.set(column_only_projections.get() + 1);
+            } else if !direct.is_empty() {
+                mixed_projections.set(mixed_projections.get() + 1);
+            }
+        }
+        Ok(())
+    })?;
+
+    for (name, count) in [
+        ("同じカラムを複数回選ぶ射影", &repeated_columns),
+        ("カラムの参照だけの射影", &column_only_projections),
+        ("カラムの参照と式が混ざった射影", &mixed_projections),
+        ("ストリーミングの問い合わせ", &streaming_queries),
+    ] {
+        assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
+    }
+    Ok(())
+}
+
+/// LIKE の文字列とパターンに使う文字の候補。
+///
+/// `%` と `_` はパターンではワイルドカードになり、文字列ではただの文字になる。
+/// 文字をスカラー値で数えることを確かめるために、複数バイトの文字を含める。
+/// 大文字と小文字の違いを確かめるために、同じ文字の大文字も含める。
+const LIKE_CHARS: [char; 6] = ['a', 'b', 'A', 'あ', '%', '_'];
+
+/// LIKE の文字列またはパターンを生成する。
+///
+/// 文字の種類を少なくして、一致する組が十分な割合で現れるようにする。
+fn sample_like_string(ctx: &mut noprop::TestCaseContext, max_len: usize) -> String {
+    let len = noprop::sample_usize_in(ctx, 0..=max_len);
+    (0..len)
+        .map(|_| LIKE_CHARS[noprop::sample_usize_in(ctx, 0..LIKE_CHARS.len())])
+        .collect()
+}
+
+/// LIKE の照合の参照実装。
+///
+/// 文字列の先頭の何文字かとパターンの先頭の何文字かが一致するかどうかを、表を埋めて
+/// 求める。実装とは別の方法で求めることで、実装の誤りを検出する。
+fn reference_like(text: &str, pattern: &str) -> bool {
+    let text: Vec<char> = text.chars().collect();
+    // previous[i] は、文字列の先頭 i 文字が、ここまでのパターンに一致するかどうかを表す
+    let mut previous = vec![false; text.len() + 1];
+    previous[0] = true;
+    for pattern_char in pattern.chars() {
+        let mut current = vec![false; text.len() + 1];
+        if pattern_char == '%' {
+            current[0] = previous[0];
+        }
+        for (index, text_char) in text.iter().enumerate() {
+            current[index + 1] = match pattern_char {
+                '%' => previous[index + 1] || current[index],
+                '_' => previous[index],
+                character => previous[index] && character == *text_char,
+            };
+        }
+        previous = current;
+    }
+    previous[text.len()]
+}
+
+/// LIKE と ILIKE の結果が、参照実装と一致することを確かめる。
+///
+/// 文字列をカラムの値として、パターンをリテラルとして渡し、LIKE、NOT LIKE、ILIKE の
+/// 結果を参照実装の結果と比べる。
+#[test]
+fn prop_like_matches_reference() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("AKE_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+
+    // 以下の計数は、対象の領域に実際に到達して検証できたことを確かめるためのものである
+    let matched_rows = Counter::new(0usize);
+    let unmatched_rows = Counter::new(0usize);
+    let retried_matches = Counter::new(0usize);
+
+    let schema = TableSchema {
+        name: String::from("t"),
+        columns: vec![ColumnDef {
+            name: String::from("c0"),
+            data_type: Type::Varchar,
+            nullable: false,
+        }],
+    };
+
+    runner.run(2048, |ctx| {
+        let row_count = noprop::sample_usize_in(ctx, 1..=4);
+        let texts: Vec<String> = (0..row_count).map(|_| sample_like_string(ctx, 8)).collect();
+        let pattern = sample_like_string(ctx, 6);
+        // 文字の候補に引用符は含まれないため、パターンをそのままリテラルにできる
+        let sql = format!(
+            "SELECT c0 LIKE '{pattern}' AS a, c0 NOT LIKE '{pattern}' AS b, \
+             c0 ILIKE '{pattern}' AS c FROM t"
+        );
+        let statement = parse(&sql).expect("生成した SQL は解析できる");
+        let plan = bind(&schema, &statement).expect("生成した SQL は束縛できる");
+        let rows: Vec<Vec<Value>> = texts
+            .iter()
+            .map(|text| vec![Value::Varchar(text.clone())])
+            .collect();
+        let batch =
+            Batch::from_rows(rows, &[Type::Varchar]).expect("生成した行はスキーマに一致する");
+        let result = execute(&plan, vec![batch]).expect("LIKE を実行できる");
+
+        let mut expected_like = Vec::new();
+        let mut expected_not_like = Vec::new();
+        let mut expected_ilike = Vec::new();
+        for text in &texts {
+            let matched = reference_like(text, &pattern);
+            if matched {
+                matched_rows.set(matched_rows.get() + 1);
+                // `%` を 2 つ以上含むパターンの一致は、`%` への割り当てをやり直す経路を通りうる
+                if pattern
+                    .chars()
+                    .filter(|character| *character == '%')
+                    .count()
+                    >= 2
+                {
+                    retried_matches.set(retried_matches.get() + 1);
+                }
+            } else {
+                unmatched_rows.set(unmatched_rows.get() + 1);
+            }
+            expected_like.push(Value::Boolean(matched));
+            expected_not_like.push(Value::Boolean(!matched));
+            expected_ilike.push(Value::Boolean(reference_like(
+                &text.to_lowercase(),
+                &pattern.to_lowercase(),
+            )));
+        }
+        assert_eq!(
+            result.columns[0].values, expected_like,
+            "LIKE の結果が参照実装と一致する\ntexts={texts:?}\npattern={pattern:?}"
+        );
+        assert_eq!(
+            result.columns[1].values, expected_not_like,
+            "NOT LIKE の結果が参照実装と一致する\ntexts={texts:?}\npattern={pattern:?}"
+        );
+        assert_eq!(
+            result.columns[2].values, expected_ilike,
+            "ILIKE の結果が参照実装と一致する\ntexts={texts:?}\npattern={pattern:?}"
+        );
+        Ok(())
+    })?;
+
+    for (name, count) in [
+        ("一致する行", &matched_rows),
+        ("一致しない行", &unmatched_rows),
+        ("% を 2 つ以上含むパターンに一致する行", &retried_matches),
+    ] {
+        assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
+    }
+    Ok(())
+}

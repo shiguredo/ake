@@ -22,6 +22,7 @@ use super::expression::{
     ValueKey, compare_f64, compare_for_grouping, compare_for_sorting, compare_non_null_values,
     eval_expr,
 };
+use super::row::{RowKeyRef, RowRef};
 
 /// ウィンドウ関数を計算し、入力のカラムの後ろに結果を追加する。
 pub(super) fn window_batch(
@@ -59,13 +60,22 @@ fn window_column(
 ) -> Result<Vec<Value>, ExecError> {
     let mut result = vec![Value::Null; input.num_rows];
     let mut partitions: HashMap<ValueKey, Vec<usize>> = HashMap::new();
+    // パーティションのキーは、行ごとに確保し直さずに使い回す
+    let mut key = Vec::with_capacity(call.partition_by.len());
     for index in 0..input.num_rows {
-        let row = input.row(index)?;
-        let mut key = Vec::with_capacity(call.partition_by.len());
+        let row = RowRef::of(input, index)?;
+        key.clear();
         for expr in &call.partition_by {
-            key.push(eval_expr(expr, &row, context)?);
+            key.push(eval_expr(expr, row, context)?);
         }
-        partitions.entry(ValueKey(key)).or_default().push(index);
+        // 既にあるパーティションは、キーを複写せずに検索する。新しいパーティションの
+        // ときだけ、キーの値を表へ移す
+        match partitions.get_mut(&RowKeyRef(RowRef::Values(&key))) {
+            Some(indices) => indices.push(index),
+            None => {
+                partitions.insert(ValueKey(core::mem::take(&mut key)), alloc::vec![index]);
+            }
+        }
     }
     for indices in partitions.into_values() {
         let entries = ordered_partition(input, &indices, &call.order_by, context)?;
@@ -83,10 +93,10 @@ fn ordered_partition(
 ) -> Result<Vec<WindowRow>, ExecError> {
     let mut entries = Vec::with_capacity(indices.len());
     for &index in indices {
-        let row = input.row(index)?;
+        let row = RowRef::of(input, index)?;
         let mut keys = Vec::with_capacity(order_by.len());
         for order in order_by {
-            keys.push(eval_expr(&order.expr, &row, context)?);
+            keys.push(eval_expr(&order.expr, row, context)?);
         }
         entries.push(WindowRow { index, keys });
     }
@@ -595,14 +605,22 @@ fn compute_window_partition(
                     ));
                 }
             };
+            // 集計の引数は、行ごとに確保し直さずに使い回す
+            let mut arguments = Vec::new();
             if call.frame.is_none() {
                 let mut state = aggregate_state(&aggregate)?;
                 let mut group_start = 0;
                 while group_start < entries.len() {
                     let group_end = window_group_end(entries, group_start);
                     for entry in &entries[group_start..group_end] {
-                        let row = input.row(entry.index)?;
-                        update_aggregate_state(&mut state, &aggregate, &row, context)?;
+                        let row = RowRef::of(input, entry.index)?;
+                        update_aggregate_state(
+                            &mut state,
+                            &aggregate,
+                            row,
+                            context,
+                            &mut arguments,
+                        )?;
                     }
                     let value = state.result();
                     for entry in &entries[group_start..group_end] {
@@ -637,8 +655,14 @@ fn compute_window_partition(
                             let end = end as usize;
                             while next_end <= end {
                                 let entry = &entries[next_end];
-                                let row = input.row(entry.index)?;
-                                update_aggregate_state(&mut state, &aggregate, &row, context)?;
+                                let row = RowRef::of(input, entry.index)?;
+                                update_aggregate_state(
+                                    &mut state,
+                                    &aggregate,
+                                    row,
+                                    context,
+                                    &mut arguments,
+                                )?;
                                 next_end += 1;
                             }
                         }
@@ -657,8 +681,14 @@ fn compute_window_partition(
                         let mut state = aggregate_state(&aggregate)?;
                         if start as isize <= end {
                             for entry in &entries[start..=end as usize] {
-                                let row = input.row(entry.index)?;
-                                update_aggregate_state(&mut state, &aggregate, &row, context)?;
+                                let row = RowRef::of(input, entry.index)?;
+                                update_aggregate_state(
+                                    &mut state,
+                                    &aggregate,
+                                    row,
+                                    context,
+                                    &mut arguments,
+                                )?;
                             }
                         }
                         result[entries[position].index] = state.result();
@@ -676,8 +706,8 @@ fn compute_window_partition(
             };
             let mut values = Vec::with_capacity(entries.len());
             for entry in entries {
-                let row = input.row(entry.index)?;
-                values.push(eval_expr(value_expr, &row, context)?);
+                let row = RowRef::of(input, entry.index)?;
+                values.push(eval_expr(value_expr, row, context)?);
             }
             let default_expr = call.arguments.get(1);
             for (position, entry) in entries.iter().enumerate() {
@@ -691,8 +721,8 @@ fn compute_window_partition(
                 let value = if let Some(target) = target {
                     values[target].clone()
                 } else if let Some(default_expr) = default_expr {
-                    let row = input.row(entry.index)?;
-                    eval_expr(default_expr, &row, context)?
+                    let row = RowRef::of(input, entry.index)?;
+                    eval_expr(default_expr, row, context)?
                 } else {
                     Value::Null
                 };
@@ -708,8 +738,8 @@ fn compute_window_partition(
             };
             let mut values = Vec::with_capacity(entries.len());
             for entry in entries {
-                let row = input.row(entry.index)?;
-                values.push(eval_expr(value_expr, &row, context)?);
+                let row = RowRef::of(input, entry.index)?;
+                values.push(eval_expr(value_expr, row, context)?);
             }
             if call.frame.is_none() {
                 let mut group_start = 0;
@@ -784,8 +814,8 @@ fn compute_quantile_window(
     let mut values = Vec::with_capacity(entries.len());
     let mut sorted_values = Vec::new();
     for entry in entries {
-        let row = input.row(entry.index)?;
-        let value = eval_expr(value_expr, &row, context)?;
+        let row = RowRef::of(input, entry.index)?;
+        let value = eval_expr(value_expr, row, context)?;
         if value.is_null() {
             values.push(None);
         } else {

@@ -13,6 +13,7 @@ use crate::types::Type;
 
 use super::expression::ValueKey;
 use super::ops::empty_batch_for_types;
+use super::row::{RowKeyRef, RowRef};
 use super::{BatchSink, ExecContext, eval_plan_into};
 
 /// 重複する行を除く。
@@ -26,8 +27,8 @@ pub(super) fn dedup_batch(
 ) -> Result<Batch, ExecError> {
     let mut kept = Vec::with_capacity(batch.num_rows);
     for index in 0..batch.num_rows {
-        let row = batch.row(index)?;
-        let key = match keys {
+        let row = RowRef::of(&batch, index)?;
+        match keys {
             Some(keys) => {
                 let mut values = Vec::with_capacity(keys.len());
                 for &key_index in keys {
@@ -42,12 +43,17 @@ pub(super) fn dedup_batch(
                     };
                     values.push(value.clone());
                 }
-                ValueKey(values)
+                if seen.insert(ValueKey(values)) {
+                    kept.push(index);
+                }
             }
-            None => ValueKey(row),
-        };
-        if seen.insert(key) {
-            kept.push(index);
+            None => {
+                // 既に見た行は、値を複写せずに判定する。初めて見た行だけ複写して覚える
+                if !seen.contains(&RowKeyRef(row)) {
+                    seen.insert(ValueKey(row.to_vec()?));
+                    kept.push(index);
+                }
+            }
         }
     }
     batch.take_rows_owned(&kept)
@@ -164,12 +170,17 @@ fn collect_set_counts(
         let mut sink = |_: &mut ExecContext, batch: Batch| {
             schema.check(&batch)?;
             for index in 0..batch.num_rows {
-                let row = batch.row(index)?;
-                let count = counts.entry(ValueKey(row)).or_insert(0);
-                if all {
-                    *count += 1;
-                } else {
-                    *count = 1;
+                let row = RowRef::of(&batch, index)?;
+                // 既にある行は、値を複写せずに数える。初めての行だけ複写して登録する
+                match counts.get_mut(&RowKeyRef(row)) {
+                    Some(count) => {
+                        if all {
+                            *count += 1;
+                        }
+                    }
+                    None => {
+                        counts.insert(ValueKey(row.to_vec()?), 1);
+                    }
                 }
             }
             Ok(())
@@ -200,8 +211,8 @@ pub(super) fn stream_intersect(
             schema.check(&batch)?;
             let mut kept = Vec::new();
             for index in 0..batch.num_rows {
-                let row = batch.row(index)?;
-                let key = ValueKey(row.clone());
+                // 表の検索は値を複写せずに行い、初めて出力する行だけ複写して覚える
+                let key = RowKeyRef(RowRef::of(&batch, index)?);
                 let emit = if all {
                     match counts.get_mut(&key) {
                         Some(count) if *count > 0 => {
@@ -210,8 +221,11 @@ pub(super) fn stream_intersect(
                         }
                         _ => false,
                     }
+                } else if counts.contains_key(&key) && !seen.contains(&key) {
+                    seen.insert(ValueKey(key.0.to_vec()?));
+                    true
                 } else {
-                    counts.contains_key(&key) && seen.insert(key)
+                    false
                 };
                 if emit {
                     kept.push(index);
@@ -250,8 +264,8 @@ pub(super) fn stream_except(
             schema.check(&batch)?;
             let mut kept = Vec::new();
             for index in 0..batch.num_rows {
-                let row = batch.row(index)?;
-                let key = ValueKey(row.clone());
+                // 表の検索は値を複写せずに行い、初めて出力する行だけ複写して覚える
+                let key = RowKeyRef(RowRef::of(&batch, index)?);
                 let emit = if all {
                     match counts.get_mut(&key) {
                         Some(count) if *count > 0 => {
@@ -260,10 +274,11 @@ pub(super) fn stream_except(
                         }
                         _ => true,
                     }
-                } else if counts.contains_key(&key) {
+                } else if counts.contains_key(&key) || seen.contains(&key) {
                     false
                 } else {
-                    seen.insert(key)
+                    seen.insert(ValueKey(key.0.to_vec()?));
+                    true
                 };
                 if emit {
                     kept.push(index);

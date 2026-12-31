@@ -12,6 +12,7 @@ use crate::types::Type;
 use crate::value::Value;
 
 use super::expression::{compare_for_sorting, eval_expr};
+use super::row::RowRef;
 use super::{BatchSink, ExecContext, eval_plan_into};
 
 /// テーブルの射影から、スキャンが読むカラムを選ぶ。
@@ -91,36 +92,75 @@ impl BatchBuilder {
         self.num_rows += 1;
     }
 
-    /// 左右の行を結合した 1 行を追加する。
-    pub(super) fn push_joined_row(&mut self, left: &[Value], right: &[Value]) {
-        for (column, value) in self.columns.iter_mut().zip(left.iter().chain(right.iter())) {
-            column.values.push(value.clone());
+    /// 行の値を複写して 1 行を追加する。
+    ///
+    /// 結合した行を渡すと、左側の値に続けて右側の値を追加する。行のカラムの数は、
+    /// 出力するカラムの数と一致していなければならない。
+    ///
+    /// エラーを返した場合、ビルダーのカラムの長さはそろっていない可能性がある。
+    /// 呼び出し側はエラーをそのまま返し、ビルダーを使い続けてはならない。
+    /// [`BatchBuilder::push_left_only`] と [`BatchBuilder::push_right_only`] も同じである。
+    pub(super) fn push_row_ref(&mut self, row: RowRef<'_>) -> Result<(), ExecError> {
+        self.check_width(row.len())?;
+        for (index, column) in self.columns.iter_mut().enumerate() {
+            column.values.push(row.value(index)?.clone());
         }
         self.num_rows += 1;
+        Ok(())
     }
 
     /// 左側だけの 1 行を追加し、右側を NULL で埋める。
-    pub(super) fn push_left_only(&mut self, left: &[Value]) {
+    ///
+    /// 左側の行のカラムの数が、出力するカラムの数を超える場合はエラーを返す。
+    pub(super) fn push_left_only(&mut self, left: RowRef<'_>) -> Result<(), ExecError> {
+        let left_count = left.len();
+        if left_count > self.columns.len() {
+            return self.check_width(left_count);
+        }
         for (index, column) in self.columns.iter_mut().enumerate() {
-            if index < left.len() {
-                column.values.push(left[index].clone());
+            if index < left_count {
+                column.values.push(left.value(index)?.clone());
             } else {
                 column.values.push(Value::Null);
             }
         }
         self.num_rows += 1;
+        Ok(())
     }
 
     /// 右側だけの 1 行を追加し、左側を NULL で埋める。
-    pub(super) fn push_right_only(&mut self, left_count: usize, right: &[Value]) {
+    ///
+    /// 左側のカラムの数と右側の行のカラムの数の合計が、出力するカラムの数と
+    /// 一致しない場合はエラーを返す。
+    pub(super) fn push_right_only(
+        &mut self,
+        left_count: usize,
+        right: RowRef<'_>,
+    ) -> Result<(), ExecError> {
+        self.check_width(left_count.saturating_add(right.len()))?;
         for (index, column) in self.columns.iter_mut().enumerate() {
             if index < left_count {
                 column.values.push(Value::Null);
             } else {
-                column.values.push(right[index - left_count].clone());
+                column.values.push(right.value(index - left_count)?.clone());
             }
         }
         self.num_rows += 1;
+        Ok(())
+    }
+
+    /// 追加する行のカラムの数が、出力するカラムの数と一致することを確かめる。
+    fn check_width(&self, actual: usize) -> Result<(), ExecError> {
+        if actual != self.columns.len() {
+            return Err(ExecError::new(
+                ExecErrorKind::InvalidPlan,
+                format!(
+                    "output row width mismatch: expected={}, actual={actual}",
+                    self.columns.len()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// 貯めた行をバッチとして取り出し、ビルダーを空にする。
@@ -158,8 +198,8 @@ pub(super) fn filter_batch(
 ) -> Result<Batch, ExecError> {
     let mut kept = Vec::with_capacity(batch.num_rows);
     for index in 0..batch.num_rows {
-        let row = batch.row(index)?;
-        match eval_expr(predicate, &row, context)? {
+        let row = RowRef::of(&batch, index)?;
+        match eval_expr(predicate, row, context)? {
             Value::Boolean(true) => kept.push(index),
             Value::Boolean(false) | Value::Null => {}
             other => {
@@ -174,20 +214,55 @@ pub(super) fn filter_batch(
 }
 
 /// 式を評価して射影する。
+///
+/// カラムの参照そのものである式は、行ごとに評価せずに、入力のカラムを出力へ移す。
+/// 文字列などの値を行ごとに複写しないためである。出力の内容は、すべての式を
+/// 行ごとに評価した場合と同じである。
 pub(super) fn project_batch(
     batch: Batch,
     expressions: &[BoundExpr],
     context: &mut ExecContext,
 ) -> Result<Batch, ExecError> {
-    let mut values: Vec<Vec<Value>> = expressions
+    let num_rows = batch.num_rows;
+    // カラムの参照そのものである式について、参照する入力のカラムの位置を求める。
+    // 位置が範囲外の参照は、行ごとの評価に任せて、従来どおりのエラーを返す
+    let direct: Vec<Option<usize>> = expressions
         .iter()
-        .map(|_| Vec::with_capacity(batch.num_rows))
+        .map(|expression| match expression {
+            BoundExpr::Column { index, .. } if *index < batch.columns.len() => Some(*index),
+            _ => None,
+        })
         .collect();
-    for index in 0..batch.num_rows {
-        let row = batch.row(index)?;
-        for (column_index, expression) in expressions.iter().enumerate() {
-            values[column_index].push(eval_expr(expression, &row, context)?);
+    let mut values: Vec<Vec<Value>> = direct
+        .iter()
+        .map(|source| match source {
+            Some(_) => Vec::new(),
+            None => Vec::with_capacity(num_rows),
+        })
+        .collect();
+    if direct.iter().any(Option::is_none) {
+        for index in 0..num_rows {
+            let row = RowRef::of(&batch, index)?;
+            for (column_index, expression) in expressions.iter().enumerate() {
+                if direct[column_index].is_none() {
+                    values[column_index].push(eval_expr(expression, row, context)?);
+                }
+            }
         }
+    }
+    // 行ごとの評価は入力のバッチを参照するため、すべて終えてからカラムを移す。
+    // 同じカラムを後ろの式も参照する場合は、最後の参照だけが移し、それまでは複写する
+    let mut input_columns = batch.columns;
+    for (position, source) in direct.iter().enumerate() {
+        let Some(source) = *source else {
+            continue;
+        };
+        let referenced_later = direct[position + 1..].contains(&Some(source));
+        values[position] = if referenced_later {
+            input_columns[source].values.clone()
+        } else {
+            core::mem::take(&mut input_columns[source].values)
+        };
     }
     let columns = expressions
         .iter()
@@ -197,7 +272,7 @@ pub(super) fn project_batch(
             values,
         })
         .collect();
-    Batch::new(columns, batch.num_rows)
+    Batch::new(columns, num_rows)
 }
 
 /// 並び替える。
