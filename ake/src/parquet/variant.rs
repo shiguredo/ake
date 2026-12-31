@@ -8,7 +8,6 @@
 //! コメント中の用語 (`basic_type` / `value_header` / `is_large` など) はこの文書に従う。
 //! フォーマットは後方互換を保って拡張されるが、将来変更される可能性はある。
 
-use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -107,10 +106,7 @@ pub enum Variant {
 /// - 10 進数が表現できる範囲を超えている ([`Error::VariantDecimalOutOfRange`])
 /// - 文字列・配列・オブジェクト・辞書の大きさが 32 bit に収まらない ([`Error::VariantTooLarge`])
 pub fn encode(value: &Variant) -> Result<VariantValue, Error> {
-    // BTreeSet は str をバイト列の辞書順に並べるため、そのまま整列済みの辞書になる
-    let mut keys = BTreeSet::new();
-    collect_keys(value, 0, &mut keys)?;
-    let dictionary: Vec<&str> = keys.into_iter().collect();
+    let dictionary = collect_dictionary(value)?;
 
     let metadata = encode_metadata(&dictionary)?;
     let mut encoded = Vec::new();
@@ -144,16 +140,13 @@ pub fn encode_shredded(
     value: &Variant,
     shredding: &VariantShredding,
 ) -> Result<VariantValue, Error> {
-    let mut keys = BTreeSet::new();
-    collect_keys(value, 0, &mut keys)?;
-    let dictionary: Vec<&str> = keys.into_iter().collect();
-
+    let dictionary = collect_dictionary(value)?;
     let metadata = encode_metadata(&dictionary)?;
-    let mut encoded = Vec::new();
-    encode_value(value, &dictionary, &mut encoded)?;
 
     // オブジェクト以外の値は Shredding できない。`typed_value` を書かず、`value` に全体を書く
     let Variant::Object(fields) = value else {
+        let mut encoded = Vec::new();
+        encode_value(value, &dictionary, &mut encoded)?;
         return Ok(VariantValue::from_shredded(
             metadata,
             encoded,
@@ -163,27 +156,38 @@ pub fn encode_shredded(
 
     // フィールド ID とオフセットはキーの辞書順に並べるため、ここでもキーの順に並べる。
     // キーの重複は、エンコードする前に拒否する
-    let mut sorted: Vec<(&str, &Variant)> = fields
-        .iter()
-        .map(|(key, field)| (key.as_str(), field))
-        .collect();
-    sorted.sort_by(|left, right| left.0.cmp(right.0));
-    if let Some(pair) = sorted.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-        return Err(Error::DuplicateVariantKey {
-            key: pair[0].0.to_string(),
-        });
+    let entries = sorted_object_entries(fields, &dictionary)?;
+
+    // フィールドの値は 1 回だけエンコードする。全体の値、Shredding しなかったフィールドを
+    // 集めた値、型が一致しなかったフィールドの値は、どれも同じ辞書を参照する同じバイト列で
+    // あるため、ここでエンコードしたバイト列を使い回す
+    let mut body = Vec::new();
+    let mut offsets = Vec::with_capacity(entries.len() + 1);
+    for (_, field) in &entries {
+        offsets.push(body.len());
+        encode_value(field, &dictionary, &mut body)?;
     }
+    offsets.push(body.len());
+    let mut encoded = object_header(entries.iter().map(|entry| entry.0), &offsets)?;
+    encoded.extend_from_slice(&body);
 
     // Shredding の定義と同じ順に、フィールドごとの値を並べる
     let shredded_fields = shredding.fields();
     let mut shredded: Vec<Option<ShreddedVariantField>> = alloc::vec![None; shredded_fields.len()];
-    let mut remainder: Vec<(String, Variant)> = Vec::new();
-    for (key, field) in sorted {
+    // Shredding しないフィールドは、辞書の位置と、エンコード済みの値を順に集める
+    let mut remainder_ids = Vec::with_capacity(entries.len());
+    let mut remainder_offsets = Vec::with_capacity(entries.len() + 1);
+    let mut remainder_body = Vec::new();
+    for (position, (field_id, field)) in entries.iter().enumerate() {
+        let key = dictionary[*field_id];
+        let field_bytes = &body[offsets[position]..offsets[position + 1]];
         let Some(index) = shredded_fields
             .iter()
             .position(|shredded_field| shredded_field.name() == key)
         else {
-            remainder.push((key.to_string(), field.clone()));
+            remainder_ids.push(*field_id);
+            remainder_offsets.push(remainder_body.len());
+            remainder_body.extend_from_slice(field_bytes);
             continue;
         };
         let data_type = shredded_fields[index].data_type();
@@ -199,14 +203,10 @@ pub fn encode_shredded(
                     value: None,
                     typed_value: Some(scalar),
                 },
-                None => {
-                    let mut bytes = Vec::new();
-                    encode_value(field, &dictionary, &mut bytes)?;
-                    ShreddedVariantField {
-                        value: Some(bytes),
-                        typed_value: None,
-                    }
-                }
+                None => ShreddedVariantField {
+                    value: Some(field_bytes.to_vec()),
+                    typed_value: None,
+                },
             },
         };
         shredded[index] = Some(values);
@@ -224,11 +224,12 @@ pub fn encode_shredded(
 
     // 残ったフィールドは、トップレベルの `value` に部分的に Shredding したオブジェクトとして
     // 書く。フィールドが 1 つも残らない場合は `value` を NULL にする
-    let object = if remainder.is_empty() {
+    let object = if remainder_ids.is_empty() {
         None
     } else {
-        let mut bytes = Vec::new();
-        encode_value(&Variant::Object(remainder), &dictionary, &mut bytes)?;
+        remainder_offsets.push(remainder_body.len());
+        let mut bytes = object_header(remainder_ids.iter().copied(), &remainder_offsets)?;
+        bytes.extend_from_slice(&remainder_body);
         Some(bytes)
     };
     Ok(VariantValue::from_shredded(
@@ -258,17 +259,65 @@ fn shredded_scalar(data_type: DataType, value: &Variant) -> Option<ShreddedScala
     }
 }
 
-/// `typed_value` に書いた値から、Variant の値を作る。
+/// 集めたキーの重複を取り除き始める、キーの数の初期値。
+const KEY_COMPACTION_INITIAL_LEN: usize = 1024;
+
+/// 値に現れるキーを集める入れ物。
 ///
-/// 根拠: Apache Parquet Format の VariantShredding.md "Reconstructing a Shredded Variant"。
-/// 整数は Variant の整数に、浮動小数点数は Variant の倍精度浮動小数点数になる。
-pub(crate) fn from_shredded_scalar(scalar: &ShreddedScalar) -> Variant {
-    match scalar {
-        ShreddedScalar::Boolean(value) => Variant::Boolean(*value),
-        ShreddedScalar::Int64(value) => Variant::Integer(*value),
-        ShreddedScalar::Float64(value) => Variant::Double(*value),
-        ShreddedScalar::String(value) => Variant::String(value.clone()),
+/// キーを並びへ足していき、最後に整列して重複を取り除く。同じキーを持つオブジェクトが
+/// 大量に並んだ値でも使用するメモリが膨らまないよう、並びが一定の長さに達するたびに
+/// 整列して重複を取り除く。次に取り除く長さは、残ったキーの数の 2 倍にするため、
+/// 使用するメモリは重複を除いたキーの数に比例し、整列の手間は全体でならされる。
+struct KeyCollector<'a> {
+    /// 集めたキー。重複を含みうる。
+    keys: Vec<&'a str>,
+    /// 並びがこの長さに達したら、整列して重複を取り除く。
+    compact_at: usize,
+}
+
+impl<'a> KeyCollector<'a> {
+    /// 空の入れ物を作る。
+    fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            compact_at: KEY_COMPACTION_INITIAL_LEN,
+        }
     }
+
+    /// キーを 1 つ足す。
+    fn push(&mut self, key: &'a str) {
+        self.keys.push(key);
+        if self.keys.len() >= self.compact_at {
+            self.compact();
+            self.compact_at = self
+                .keys
+                .len()
+                .saturating_mul(2)
+                .max(KEY_COMPACTION_INITIAL_LEN);
+        }
+    }
+
+    /// 整列して重複を取り除く。
+    fn compact(&mut self) {
+        // str の順序は、符号なしバイト列の辞書順である
+        self.keys.sort_unstable();
+        self.keys.dedup();
+    }
+
+    /// 符号なしバイト列の辞書順に、重複なく並べたキーを返す。
+    fn into_dictionary(mut self) -> Vec<&'a str> {
+        self.compact();
+        self.keys
+    }
+}
+
+/// 値に現れるすべてのキーを、符号なしバイト列の辞書順に重複なく並べた辞書を作る。
+///
+/// 入れ子の深さもここで確かめる。
+fn collect_dictionary(value: &Variant) -> Result<Vec<&str>, Error> {
+    let mut keys = KeyCollector::new();
+    collect_keys(value, 0, &mut keys)?;
+    Ok(keys.into_dictionary())
 }
 
 /// 値に現れるすべてのキーを集める。入れ子の深さもここで確かめる。
@@ -277,7 +326,7 @@ pub(crate) fn from_shredded_scalar(scalar: &ShreddedScalar) -> Variant {
 fn collect_keys<'a>(
     value: &'a Variant,
     depth: usize,
-    keys: &mut BTreeSet<&'a str>,
+    keys: &mut KeyCollector<'a>,
 ) -> Result<(), Error> {
     match value {
         Variant::Null
@@ -300,7 +349,7 @@ fn collect_keys<'a>(
                 return Err(Error::VariantTooDeep { limit: MAX_DEPTH });
             }
             for (key, field) in fields {
-                keys.insert(key);
+                keys.push(key);
                 collect_keys(field, depth + 1, keys)?;
             }
             Ok(())
@@ -316,7 +365,8 @@ fn encode_metadata(dictionary: &[&str]) -> Result<Vec<u8>, Error> {
     let total_len: usize = dictionary.iter().map(|key| key.len()).sum();
     let offset_size = unsigned_size(total_len.max(dictionary.len()))?;
 
-    let mut out = Vec::new();
+    // ヘッダー、要素数、`要素数 + 1` 個のオフセット、キーのバイト列の大きさを先に確保する
+    let mut out = Vec::with_capacity(1 + offset_size * (dictionary.len() + 2) + total_len);
     out.push(METADATA_VERSION | METADATA_SORTED_STRINGS | ((offset_size as u8 - 1) << 6));
     write_unsigned(&mut out, dictionary.len(), offset_size);
     let mut offset = 0;
@@ -348,74 +398,135 @@ fn encode_value(value: &Variant, dictionary: &[&str], out: &mut Vec<u8>) -> Resu
         }
         Variant::String(value) => encode_string(value, out)?,
         Variant::Array(elements) => {
-            // 要素を順にエンコードし、要素ごとの開始位置を控える
-            let mut body = Vec::new();
-            let mut offsets = Vec::new();
+            // 要素を `out` の末尾へ順に書き、要素ごとの開始位置を控える。ヘッダーの大きさは
+            // 要素をすべて書くまで決まらないため、書き終えてから要素の前へ差し込む
+            let body_start = out.len();
+            let mut offsets = Vec::with_capacity(elements.len() + 1);
             for element in elements {
-                offsets.push(body.len());
-                encode_value(element, dictionary, &mut body)?;
+                offsets.push(out.len() - body_start);
+                encode_value(element, dictionary, out)?;
             }
-            offsets.push(body.len());
+            let body_len = out.len() - body_start;
+            offsets.push(body_len);
 
-            let offset_size = unsigned_size(body.len())?;
+            let offset_size = unsigned_size(body_len)?;
             let is_large = elements.len() > SMALL_CONTAINER_MAX_LEN;
             // array_header: (is_large << 2 | field_offset_size_minus_one)
-            let header = (u8::from(is_large) << 2) | (offset_size as u8 - 1);
-            out.push((header << 2) | BASIC_ARRAY);
-            write_len(out, elements.len(), is_large)?;
+            let array_header = (u8::from(is_large) << 2) | (offset_size as u8 - 1);
+            let mut header =
+                Vec::with_capacity(container_len_size(is_large) + 1 + offsets.len() * offset_size);
+            header.push((array_header << 2) | BASIC_ARRAY);
+            write_len(&mut header, elements.len(), is_large)?;
             for offset in offsets {
-                write_unsigned(out, offset, offset_size);
+                write_unsigned(&mut header, offset, offset_size);
             }
-            out.extend_from_slice(&body);
+            out.splice(body_start..body_start, header);
         }
         Variant::Object(fields) => {
-            // フィールド ID とオフセットは、キーの辞書順に並べなければならない。
-            // 値もその順に書くため、オフセットは昇順になる
-            let mut sorted: Vec<(&str, &Variant)> = fields
-                .iter()
-                .map(|(key, field)| (key.as_str(), field))
-                .collect();
-            sorted.sort_by(|left, right| left.0.cmp(right.0));
-            if let Some(pair) = sorted.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-                return Err(Error::DuplicateVariantKey {
-                    key: pair[0].0.to_string(),
-                });
-            }
-
-            let mut body = Vec::new();
-            let mut offsets = Vec::new();
-            let mut field_ids = Vec::new();
-            for (key, field) in sorted {
-                let field_id = dictionary
-                    .binary_search(&key)
-                    .expect("never fails: the dictionary contains every key of the value");
-                field_ids.push(field_id);
-                offsets.push(body.len());
-                encode_value(field, dictionary, &mut body)?;
-            }
-            offsets.push(body.len());
-
-            // 辞書の位置は昇順に並ぶため、最後のフィールド ID が最大である
-            let field_id_size = unsigned_size(field_ids.last().copied().unwrap_or(0))?;
-            let offset_size = unsigned_size(body.len())?;
-            let is_large = fields.len() > SMALL_CONTAINER_MAX_LEN;
-            // object_header: (is_large << 4 | field_id_size_minus_one << 2
-            //                 | field_offset_size_minus_one)
-            let header = (u8::from(is_large) << 4)
-                | ((field_id_size as u8 - 1) << 2)
-                | (offset_size as u8 - 1);
-            out.push((header << 2) | BASIC_OBJECT);
-            write_len(out, fields.len(), is_large)?;
-            for field_id in field_ids {
-                write_unsigned(out, field_id, field_id_size);
-            }
-            for offset in offsets {
-                write_unsigned(out, offset, offset_size);
-            }
-            out.extend_from_slice(&body);
+            let entries = sorted_object_entries(fields, dictionary)?;
+            encode_object(&entries, dictionary, out)?;
         }
     }
     Ok(())
+}
+
+/// 配列またはオブジェクトの要素数を書くバイト数を返す。
+///
+/// `is_large` なら 4 バイト、そうでなければ 1 バイトである ([`write_len`] と対応する)。
+fn container_len_size(is_large: bool) -> usize {
+    if is_large { 4 } else { 1 }
+}
+
+/// オブジェクトのフィールドを、辞書の位置と値の組にして、辞書の位置の順に並べる。
+///
+/// 辞書は整列済みで重複がないため、辞書の位置の順はキーの辞書順と同じである。
+/// キーの文字列を比べ直さずに、整数の比較だけで並べられる。
+///
+/// 同じキーを 2 つ以上持つ場合は [`Error::DuplicateVariantKey`] を返す。
+///
+/// # Panics
+///
+/// `dictionary` がオブジェクトのキーを含まない場合はパニックする。辞書は同じ値から
+/// [`collect_dictionary`] で作るため、そのような辞書は渡されない。
+fn sorted_object_entries<'a>(
+    fields: &'a [(String, Variant)],
+    dictionary: &[&str],
+) -> Result<Vec<(usize, &'a Variant)>, Error> {
+    let mut entries = Vec::with_capacity(fields.len());
+    for (key, field) in fields {
+        let field_id = dictionary
+            .binary_search(&key.as_str())
+            .expect("never fails: the dictionary contains every key of the value");
+        entries.push((field_id, field));
+    }
+    // 同じキーは拒否するため、並べ替えが安定である必要はない
+    entries.sort_unstable_by_key(|entry| entry.0);
+    if let Some(pair) = entries.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(Error::DuplicateVariantKey {
+            key: dictionary[pair[0].0].to_string(),
+        });
+    }
+    Ok(entries)
+}
+
+/// オブジェクトをエンコードし、`out` の末尾へ追記する。
+///
+/// `entries` は、フィールドの辞書の位置と値の組を、辞書の位置の昇順に重複なく並べたもので
+/// なければならない ([`sorted_object_entries`] が返す並び、またはその一部)。
+fn encode_object(
+    entries: &[(usize, &Variant)],
+    dictionary: &[&str],
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    // フィールド ID とオフセットは、キーの辞書順に並べなければならない。
+    // 値もその順に書くため、オフセットは昇順になる。
+    // 値を `out` の末尾へ順に書き、値ごとの開始位置を控える。ヘッダーの大きさは値を
+    // すべて書くまで決まらないため、書き終えてから値の前へ差し込む
+    let body_start = out.len();
+    let mut offsets = Vec::with_capacity(entries.len() + 1);
+    for (_, field) in entries {
+        offsets.push(out.len() - body_start);
+        encode_value(field, dictionary, out)?;
+    }
+    let body_len = out.len() - body_start;
+    offsets.push(body_len);
+
+    let header = object_header(entries.iter().map(|entry| entry.0), &offsets)?;
+    out.splice(body_start..body_start, header);
+    Ok(())
+}
+
+/// オブジェクトのヘッダー (`value_metadata`、要素数、フィールド ID、オフセット) を作る。
+///
+/// `field_ids` は、フィールドの辞書の位置を昇順に重複なく並べたものである。`offsets` は、
+/// フィールドの値の開始位置を同じ順に並べ、末尾に値の並び全体の長さを足したもので
+/// あり、長さは `field_ids` より 1 つ多い。返したヘッダーの直後に値の並びを置くと、
+/// オブジェクトのエンコードになる。
+fn object_header(
+    field_ids: impl DoubleEndedIterator<Item = usize> + ExactSizeIterator + Clone,
+    offsets: &[usize],
+) -> Result<Vec<u8>, Error> {
+    let count = field_ids.len();
+    // 辞書の位置は昇順に並ぶため、最後のフィールド ID が最大である
+    let field_id_size = unsigned_size(field_ids.clone().next_back().unwrap_or(0))?;
+    let offset_size = unsigned_size(offsets.last().copied().unwrap_or(0))?;
+    let is_large = count > SMALL_CONTAINER_MAX_LEN;
+    // object_header: (is_large << 4 | field_id_size_minus_one << 2
+    //                 | field_offset_size_minus_one)
+    let object_header =
+        (u8::from(is_large) << 4) | ((field_id_size as u8 - 1) << 2) | (offset_size as u8 - 1);
+    let mut header = Vec::with_capacity(
+        container_len_size(is_large) + 1 + count * field_id_size + offsets.len() * offset_size,
+    );
+    header.push((object_header << 2) | BASIC_OBJECT);
+    write_len(&mut header, count, is_large)?;
+    for field_id in field_ids {
+        write_unsigned(&mut header, field_id, field_id_size);
+    }
+    for offset in offsets {
+        write_unsigned(&mut header, *offset, offset_size);
+    }
+    Ok(header)
 }
 
 /// 整数を、値が収まる最小の幅のプリミティブ型でエンコードする。
@@ -534,9 +645,18 @@ fn write_unsigned(out: &mut Vec<u8>, value: usize, size: usize) {
 /// `metadata` は Parquet の VARIANT の metadata のカラム、`value` は value のカラムの
 /// 1 行分のバイト列である。形式が正しくない場合は [`Error::InvalidFile`] を返す。
 pub fn decode(metadata: &[u8], value: &[u8]) -> Result<Variant, Error> {
-    let dictionary = decode_metadata(metadata)?;
+    let dictionary = decode_dictionary(metadata)?;
+    decode_with_dictionary(&dictionary, value)
+}
+
+/// 読み出し済みのキーの辞書を使って、Variant Binary Encoding の値のバイト列を値に戻す。
+///
+/// `dictionary` は、同じ行の metadata から [`decode_dictionary`] で読んだ辞書である。
+/// 同じ metadata を参照する値をいくつも読むときに、辞書を読み直さずに済ませるために使う。
+/// 形式が正しくない場合は [`Error::InvalidFile`] を返す。
+pub(crate) fn decode_with_dictionary(dictionary: &[&str], value: &[u8]) -> Result<Variant, Error> {
     let mut position = 0;
-    let decoded = decode_value(value, &mut position, &dictionary, 0)?;
+    let decoded = decode_value(value, &mut position, dictionary, 0)?;
     if position != value.len() {
         return Err(invalid("variant value has trailing bytes"));
     }
@@ -585,7 +705,9 @@ fn read_fixed<const N: usize>(bytes: &[u8], position: &mut usize) -> Result<[u8;
 /// メタデータから、キーの辞書を読む。
 ///
 /// ヘッダー、辞書の要素数、`要素数 + 1` 個のオフセット、キーのバイト列の順に並ぶ。
-fn decode_metadata(metadata: &[u8]) -> Result<Vec<String>, Error> {
+/// 返すキーは `metadata` のバイト列を指す。キーごとに文字列を確保しないためである。
+/// 形式が正しくない場合は [`Error::InvalidFile`] を返す。
+pub(crate) fn decode_dictionary(metadata: &[u8]) -> Result<Vec<&str>, Error> {
     let mut position = 0;
     let header = read_unsigned(metadata, &mut position, 1)?;
     if header & 0x0F != usize::from(METADATA_VERSION) {
@@ -626,7 +748,7 @@ fn decode_metadata(metadata: &[u8]) -> Result<Vec<String>, Error> {
             .ok_or_else(|| invalid("invalid variant dictionary offsets"))?;
         let key = core::str::from_utf8(bytes)
             .map_err(|_| invalid("variant dictionary key is not UTF-8"))?;
-        keys.push(key.to_string());
+        keys.push(key);
     }
     Ok(keys)
 }
@@ -635,7 +757,7 @@ fn decode_metadata(metadata: &[u8]) -> Result<Vec<String>, Error> {
 fn decode_value(
     bytes: &[u8],
     position: &mut usize,
-    dictionary: &[String],
+    dictionary: &[&str],
     depth: usize,
 ) -> Result<Variant, Error> {
     let header = read_unsigned(bytes, position, 1)?;
@@ -795,7 +917,7 @@ fn decode_object(
     bytes: &[u8],
     position: &mut usize,
     header: usize,
-    dictionary: &[String],
+    dictionary: &[&str],
     depth: usize,
 ) -> Result<Variant, Error> {
     if depth >= MAX_DEPTH {
@@ -831,7 +953,7 @@ fn decode_object(
         let mut inner = 0;
         let value = decode_value(&body[start..], &mut inner, dictionary, depth + 1)?;
         ranges.push((start, start + inner));
-        fields.push((key.clone(), value));
+        fields.push((key.to_string(), value));
     }
     // 値の範囲が重なったり、値の並びに隙間や余りがあったりしないかを確かめる
     ranges.sort_unstable_by_key(|range| range.0);
@@ -859,7 +981,7 @@ fn decode_array(
     bytes: &[u8],
     position: &mut usize,
     header: usize,
-    dictionary: &[String],
+    dictionary: &[&str],
     depth: usize,
 ) -> Result<Variant, Error> {
     if depth >= MAX_DEPTH {
