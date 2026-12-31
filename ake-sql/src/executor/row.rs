@@ -187,3 +187,60 @@ impl Equivalent<ValueKey> for RowKeyRef<'_> {
         })
     }
 }
+
+/// バッチの行から、指定した位置のカラムだけを取り出した、値を所有しないキー。
+///
+/// グループ化とパーティションのキーを、行ごとに複写せずに検索するために使う。
+/// ハッシュと等値の判定は [`ValueKey`] と同じ結果になるように実装する。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SelectedRowKeyRef<'a> {
+    /// 行を持つバッチ。
+    batch: &'a Batch,
+    /// バッチの中での行の位置。
+    row: usize,
+    /// キーにするカラムの位置。
+    columns: &'a [usize],
+}
+
+impl<'a> SelectedRowKeyRef<'a> {
+    /// バッチの行と、キーにするカラムの位置から作る。
+    pub(super) fn new(batch: &'a Batch, row: usize, columns: &'a [usize]) -> Self {
+        Self {
+            batch,
+            row,
+            columns,
+        }
+    }
+
+    /// 指定した位置のキーの値を返す。
+    fn get(&self, index: usize) -> Option<&'a Value> {
+        let column = *self.columns.get(index)?;
+        self.batch.columns.get(column)?.values.get(self.row)
+    }
+}
+
+impl Hash for SelectedRowKeyRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // `ValueKey` と同じ順序で、長さ、値の順にハッシュへ入れる
+        let len = self.columns.len();
+        len.hash(state);
+        for index in 0..len {
+            // 値がないのは、カラムが行数より短い壊れたバッチの場合だけである。
+            // そのような行は `equivalent` がどのキーとも等しくないと判定する
+            hash_value(self.get(index).unwrap_or(&Value::Null), state);
+        }
+    }
+}
+
+impl Equivalent<ValueKey> for SelectedRowKeyRef<'_> {
+    fn equivalent(&self, key: &ValueKey) -> bool {
+        let len = self.columns.len();
+        if len != key.0.len() {
+            return false;
+        }
+        key.0.iter().enumerate().all(|(index, right)| {
+            self.get(index)
+                .is_some_and(|left| compare_for_grouping(left, right) == Ordering::Equal)
+        })
+    }
+}

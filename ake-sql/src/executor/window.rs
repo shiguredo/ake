@@ -22,7 +22,7 @@ use super::expression::{
     ValueKey, compare_f64, compare_for_grouping, compare_for_sorting, compare_non_null_values,
     eval_expr,
 };
-use super::row::{RowKeyRef, RowRef};
+use super::row::{RowKeyRef, RowRef, SelectedRowKeyRef};
 
 /// ウィンドウ関数を計算し、入力のカラムの後ろに結果を追加する。
 pub(super) fn window_batch(
@@ -41,7 +41,7 @@ pub(super) fn window_batch(
     }
     let mut columns = input.columns;
     columns.extend(results);
-    Batch::new(columns, num_rows)
+    Ok(Batch::from_executor(columns, num_rows))
 }
 
 /// 並び替えのキーの値。
@@ -90,20 +90,46 @@ fn window_column(
         return Ok(result);
     }
     let mut partitions: HashMap<ValueKey, Vec<usize>> = HashMap::new();
-    // パーティションのキーは、行ごとに確保し直さずに使い回す
-    let mut key = Vec::with_capacity(call.partition_by.len());
-    for index in 0..input.num_rows {
-        let row = RowRef::of(input, index)?;
-        key.clear();
-        for expr in &call.partition_by {
-            key.push(eval_expr(expr, row, context)?);
+    // パーティションのキーがすべてカラムの参照なら、行の値を複写せずに検索する
+    let partition_columns: Option<Vec<usize>> = call
+        .partition_by
+        .iter()
+        .map(|expr| match expr {
+            BoundExpr::Column { index, .. } => Some(*index),
+            _ => None,
+        })
+        .collect();
+    if let Some(partition_columns) = partition_columns {
+        for index in 0..input.num_rows {
+            let lookup = SelectedRowKeyRef::new(input, index, &partition_columns);
+            match partitions.get_mut(&lookup) {
+                Some(indices) => indices.push(index),
+                None => {
+                    let row = RowRef::of(input, index)?;
+                    let mut key = Vec::with_capacity(partition_columns.len());
+                    for &column in &partition_columns {
+                        key.push(row.value(column)?.clone());
+                    }
+                    partitions.insert(ValueKey(key), alloc::vec![index]);
+                }
+            }
         }
-        // 既にあるパーティションは、キーを複写せずに検索する。新しいパーティションの
-        // ときだけ、キーの値を表へ移す
-        match partitions.get_mut(&RowKeyRef(RowRef::Values(&key))) {
-            Some(indices) => indices.push(index),
-            None => {
-                partitions.insert(ValueKey(core::mem::take(&mut key)), alloc::vec![index]);
+    } else {
+        // パーティションのキーは、行ごとに確保し直さずに使い回す
+        let mut key = Vec::with_capacity(call.partition_by.len());
+        for index in 0..input.num_rows {
+            let row = RowRef::of(input, index)?;
+            key.clear();
+            for expr in &call.partition_by {
+                key.push(eval_expr(expr, row, context)?);
+            }
+            // 既にあるパーティションは、キーを複写せずに検索する。新しいパーティションの
+            // ときだけ、キーの値を表へ移す
+            match partitions.get_mut(&RowKeyRef(RowRef::Values(&key))) {
+                Some(indices) => indices.push(index),
+                None => {
+                    partitions.insert(ValueKey(core::mem::take(&mut key)), alloc::vec![index]);
+                }
             }
         }
     }
