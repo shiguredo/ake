@@ -44,12 +44,35 @@ pub(super) fn window_batch(
     Batch::new(columns, num_rows)
 }
 
+/// 並び替えのキーの値。
+///
+/// 1 つのキーのときは `Vec` を確保せずに値を持つ。
+enum WindowKeys {
+    /// キーがない場合。
+    Empty,
+    /// キーが 1 つの場合の値。
+    One(Value),
+    /// キーが複数ある場合の値の並び。
+    Many(Vec<Value>),
+}
+
+impl WindowKeys {
+    /// キーの値をスライスとして返す。
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Empty => &[],
+            Self::One(value) => core::slice::from_ref(value),
+            Self::Many(values) => values.as_slice(),
+        }
+    }
+}
+
 /// ウィンドウのパーティション内の 1 行。
 struct WindowRow {
     /// 入力の中での行の位置。
     index: usize,
     /// ORDER BY のキーの値。
-    keys: Vec<Value>,
+    keys: WindowKeys,
 }
 
 /// 1 つのウィンドウ関数の結果を計算する。
@@ -59,6 +82,13 @@ fn window_column(
     context: &mut ExecContext,
 ) -> Result<Vec<Value>, ExecError> {
     let mut result = vec![Value::Null; input.num_rows];
+    // PARTITION BY がなければ全体が 1 つのパーティションなので、
+    // ハッシュ表を作らずに行を直接並べる
+    if call.partition_by.is_empty() {
+        let entries = ordered_partition(input, None, &call.order_by, context)?;
+        compute_window_partition(input, call, &entries, &mut result, context)?;
+        return Ok(result);
+    }
     let mut partitions: HashMap<ValueKey, Vec<usize>> = HashMap::new();
     // パーティションのキーは、行ごとに確保し直さずに使い回す
     let mut key = Vec::with_capacity(call.partition_by.len());
@@ -78,7 +108,7 @@ fn window_column(
         }
     }
     for indices in partitions.into_values() {
-        let entries = ordered_partition(input, &indices, &call.order_by, context)?;
+        let entries = ordered_partition(input, Some(&indices), &call.order_by, context)?;
         compute_window_partition(input, call, &entries, &mut result, context)?;
     }
     Ok(result)
@@ -87,22 +117,49 @@ fn window_column(
 /// パーティションの行を ORDER BY の順に並べる。
 fn ordered_partition(
     input: &Batch,
-    indices: &[usize],
+    indices: Option<&[usize]>,
     order_by: &[WindowOrder],
     context: &mut ExecContext,
 ) -> Result<Vec<WindowRow>, ExecError> {
-    let mut entries = Vec::with_capacity(indices.len());
-    for &index in indices {
+    let entry_count = indices.map_or(input.num_rows, |indices| indices.len());
+    let mut entries = Vec::with_capacity(entry_count);
+    let mut push_entry = |index: usize, context: &mut ExecContext| -> Result<(), ExecError> {
         let row = RowRef::of(input, index)?;
-        let mut keys = Vec::with_capacity(order_by.len());
-        for order in order_by {
-            keys.push(eval_expr(&order.expr, row, context)?);
-        }
+        let keys = match order_by {
+            [] => WindowKeys::Empty,
+            [order] => WindowKeys::One(eval_expr(&order.expr, row, context)?),
+            orders => {
+                let mut keys = Vec::with_capacity(orders.len());
+                for order in orders {
+                    keys.push(eval_expr(&order.expr, row, context)?);
+                }
+                WindowKeys::Many(keys)
+            }
+        };
         entries.push(WindowRow { index, keys });
+        Ok(())
+    };
+    match indices {
+        Some(indices) => {
+            for &index in indices {
+                push_entry(index, context)?;
+            }
+        }
+        None => {
+            for index in 0..input.num_rows {
+                push_entry(index, context)?;
+            }
+        }
     }
     if !order_by.is_empty() {
         entries.sort_by(|left, right| {
-            for ((left_key, right_key), order) in left.keys.iter().zip(&right.keys).zip(order_by) {
+            for ((left_key, right_key), order) in left
+                .keys
+                .as_slice()
+                .iter()
+                .zip(right.keys.as_slice())
+                .zip(order_by)
+            {
                 let ordering =
                     compare_for_sorting(left_key, right_key, order.descending, order.nulls_first);
                 if ordering != Ordering::Equal {
@@ -118,7 +175,9 @@ fn ordered_partition(
 /// ORDER BY のキーが同じピアの終わりを返す。
 fn window_group_end(entries: &[WindowRow], start: usize) -> usize {
     let mut end = start + 1;
-    while end < entries.len() && window_keys_equal(&entries[start].keys, &entries[end].keys) {
+    while end < entries.len()
+        && window_keys_equal(entries[start].keys.as_slice(), entries[end].keys.as_slice())
+    {
         end += 1;
     }
     end
@@ -192,7 +251,7 @@ impl RangeOrderInfo {
         let mut numeric_start = entries.len();
         let mut numeric_end = 0;
         for (index, entry) in entries.iter().enumerate() {
-            if !range_key_is_null_or_nan(&entry.keys[0]) {
+            if !range_key_is_null_or_nan(&entry.keys.as_slice()[0]) {
                 numeric_start = numeric_start.min(index);
                 numeric_end = index + 1;
             }
@@ -300,7 +359,7 @@ fn range_start_index(
     let mut high = info.numeric_end;
     while low < high {
         let middle = low + (high - low) / 2;
-        let ordering = compare_range_key(&entries[middle].keys[0], boundary);
+        let ordering = compare_range_key(&entries[middle].keys.as_slice()[0], boundary);
         let before = if descending {
             ordering == Ordering::Greater
         } else {
@@ -326,7 +385,7 @@ fn range_end_index(
     let mut high = info.numeric_end;
     while low < high {
         let middle = low + (high - low) / 2;
-        let ordering = compare_range_key(&entries[middle].keys[0], boundary);
+        let ordering = compare_range_key(&entries[middle].keys.as_slice()[0], boundary);
         let after = if descending {
             ordering == Ordering::Less
         } else {
@@ -442,7 +501,7 @@ fn range_frame_bounds(
         .first()
         .map(|order| order.descending)
         .unwrap_or(false);
-    let current = &entries[position].keys[0];
+    let current = &entries[position].keys.as_slice()[0];
     let null_or_nan = range_key_is_null_or_nan(current);
     let start = match frame.start {
         WindowFrameBound::UnboundedPreceding => {
