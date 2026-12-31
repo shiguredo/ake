@@ -383,7 +383,7 @@ pub(in crate::executor) fn collect_plan(
         };
         eval_plan_into(plan, context, &mut sink, stop)?;
     }
-    Batch::concat(batches)
+    Batch::concat_executor(batches)
 }
 
 /// プランが出力するカラムの数を返す。
@@ -530,7 +530,7 @@ pub(in crate::executor) fn eval_plan_into(
                         .push(eval_expr(expr, RowRef::Values(&[]), context)?);
                 }
             }
-            let batch = Batch::new(columns, rows.len())?;
+            let batch = Batch::from_executor(columns, rows.len());
             sink(context, batch)?;
             Ok(())
         }

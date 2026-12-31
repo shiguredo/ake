@@ -111,7 +111,7 @@ impl TopN {
                 column.values.push(value);
             }
         }
-        Ok(alloc::vec![Batch::new(columns, row_count)?])
+        Ok(alloc::vec![Batch::from_executor(columns, row_count)])
     }
 
     /// バッチのカラムの数と型を確かめる。

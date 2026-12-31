@@ -113,14 +113,14 @@ impl StreamingQuery {
                 }
                 Stage::Sort { keys, batches } => {
                     if !batches.is_empty() {
-                        let batch = Batch::concat(batches)?;
+                        let batch = Batch::concat_executor(batches)?;
                         let sorted = sort_batch(batch, &keys)?;
                         self.push_stage(index + 1, sorted)?;
                     }
                 }
                 Stage::Window { windows, batches } => {
                     if !batches.is_empty() {
-                        let batch = Batch::concat(batches)?;
+                        let batch = Batch::concat_executor(batches)?;
                         let output = window_batch(batch, &windows, &mut self.context)?;
                         self.push_stage(index + 1, output)?;
                     }

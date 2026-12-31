@@ -53,7 +53,7 @@ pub(super) fn select_scan_columns(
         };
         selected.push(column);
     }
-    Batch::new(selected, num_rows)
+    Ok(Batch::from_executor(selected, num_rows))
 }
 
 /// 出力バッチを組み立てる。
@@ -174,7 +174,7 @@ impl BatchBuilder {
             })
             .collect();
         let num_rows = core::mem::replace(&mut self.num_rows, 0);
-        Batch::new(columns, num_rows)
+        Ok(Batch::from_executor(columns, num_rows))
     }
 }
 
@@ -187,7 +187,7 @@ pub(super) fn empty_batch_for_types(data_types: &[Type]) -> Result<Batch, ExecEr
             values: Vec::new(),
         })
         .collect();
-    Batch::new(columns, 0)
+    Ok(Batch::from_executor(columns, 0))
 }
 
 /// 述語で行を絞り込む。
@@ -272,7 +272,7 @@ pub(super) fn project_batch(
             values,
         })
         .collect();
-    Batch::new(columns, num_rows)
+    Ok(Batch::from_executor(columns, num_rows))
 }
 
 /// 並び替える。
