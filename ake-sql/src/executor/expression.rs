@@ -1,8 +1,8 @@
 //! 式の評価と型変換。
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
@@ -14,30 +14,23 @@ use crate::exec_error::{ExecError, ExecErrorKind};
 use crate::interval::{self, Interval};
 use crate::json_functions::{self, JsonArrayElement};
 use crate::operator::{BinaryOp, UnaryOp};
-use crate::plan::{BoundExpr, plan_contains_outer_column};
+use crate::plan::{BoundExpr, QueryPlan, plan_contains_outer_column};
 use crate::time;
 use crate::types::{ListElement, Type};
 use crate::value::Value;
 
+use super::row::{RowKeyRef, RowRef};
 use super::subquery::{eval_exists_subquery, eval_in_subquery_set, eval_scalar_subquery};
 use super::{CachedSubquery, ExecContext};
 
 /// 式を 1 行の値で評価する。
 pub(super) fn eval_expr(
     expr: &BoundExpr,
-    row: &[Value],
+    row: RowRef<'_>,
     context: &mut ExecContext,
 ) -> Result<Value, ExecError> {
     match expr {
-        BoundExpr::Column { index, .. } => row.get(*index).cloned().ok_or_else(|| {
-            ExecError::new(
-                ExecErrorKind::InvalidPlan,
-                format!(
-                    "column index out of range: index={index}, row={}",
-                    row.len()
-                ),
-            )
-        }),
+        BoundExpr::Column { index, .. } => row.value(*index).cloned(),
         BoundExpr::OuterColumn { level, index, .. } => {
             let position = context
                 .outer_rows
@@ -89,16 +82,16 @@ pub(super) fn eval_expr(
             right,
             result,
         } => {
-            let left = eval_expr(left, row, context)?;
-            let right = eval_expr(right, row, context)?;
+            let left = eval_operand(left, row, context)?;
+            let right = eval_operand(right, row, context)?;
             eval_binary(*op, &left, &right, *result)
         }
         BoundExpr::Unary { op, expr, .. } => {
-            let value = eval_expr(expr, row, context)?;
+            let value = eval_operand(expr, row, context)?;
             eval_unary(*op, &value)
         }
         BoundExpr::IsNull { expr, negated } => {
-            let value = eval_expr(expr, row, context)?;
+            let value = eval_operand(expr, row, context)?;
             let is_null = value.is_null();
             Ok(Value::Boolean(if *negated { !is_null } else { is_null }))
         }
@@ -115,7 +108,7 @@ pub(super) fn eval_expr(
         } => eval_between(expr, low, high, *negated, row, context),
         BoundExpr::Subquery { plan, span, .. } => {
             let key = (span.start(), span.end());
-            let correlated = plan_contains_outer_column(&plan.plan);
+            let correlated = subquery_is_correlated(key, plan, context);
             if !correlated && let Some(CachedSubquery::Scalar(value)) = context.subqueries.get(&key)
             {
                 return Ok(value.clone());
@@ -134,9 +127,9 @@ pub(super) fn eval_expr(
             negated,
             span,
         } => {
-            let value = eval_expr(expr, row, context)?;
+            let value = eval_operand(expr, row, context)?;
             let key = (span.start(), span.end());
-            let correlated = plan_contains_outer_column(&plan.plan);
+            let correlated = subquery_is_correlated(key, plan, context);
             if correlated {
                 let (values, has_null) = eval_in_subquery_set(plan, true, row, context)?;
                 return eval_in_set(&value, &values, has_null, *negated);
@@ -161,7 +154,7 @@ pub(super) fn eval_expr(
         }
         BoundExpr::Exists { plan, span } => {
             let key = (span.start(), span.end());
-            let correlated = plan_contains_outer_column(&plan.plan);
+            let correlated = subquery_is_correlated(key, plan, context);
             if !correlated
                 && let Some(CachedSubquery::Exists(exists)) = context.subqueries.get(&key)
             {
@@ -235,11 +228,45 @@ pub(super) fn eval_expr(
             negated,
             case_insensitive,
         } => {
-            let value = eval_expr(expr, row, context)?;
-            let pattern = eval_expr(pattern, row, context)?;
+            let value = eval_operand(expr, row, context)?;
+            let pattern = eval_operand(pattern, row, context)?;
             eval_like(&value, &pattern, *negated, *case_insensitive)
         }
     }
+}
+
+/// 式を 1 行の値で評価する。値を複写せずに済む場合は、参照を返す。
+///
+/// カラムの参照とリテラルは、行と式が持つ値をそのまま指す。比較や算術のように値を
+/// 読むだけの演算では、文字列などの複写を避けられる。それ以外の式は [`eval_expr`] で
+/// 評価する。評価の順序と返すエラーは [`eval_expr`] と同じである。
+fn eval_operand<'a>(
+    expr: &'a BoundExpr,
+    row: RowRef<'a>,
+    context: &mut ExecContext,
+) -> Result<Cow<'a, Value>, ExecError> {
+    match expr {
+        BoundExpr::Column { index, .. } => row.value(*index).map(Cow::Borrowed),
+        BoundExpr::Literal { value } => Ok(Cow::Borrowed(value)),
+        _ => eval_expr(expr, row, context).map(Cow::Owned),
+    }
+}
+
+/// サブクエリが外側の行を参照するかどうかを返す。
+///
+/// プランをたどって調べた結果を、サブクエリの式の位置をキーにして覚えておく。
+/// 行ごとにプランをたどり直さないためである。
+fn subquery_is_correlated(
+    key: (usize, usize),
+    plan: &QueryPlan,
+    context: &mut ExecContext,
+) -> bool {
+    if let Some(correlated) = context.subquery_correlations.get(&key) {
+        return *correlated;
+    }
+    let correlated = plan_contains_outer_column(&plan.plan);
+    context.subquery_correlations.insert(key, correlated);
+    correlated
 }
 
 /// パターン一致を評価する。
@@ -272,25 +299,56 @@ fn eval_like(
 }
 
 /// `%` と `_` を含むパターンが文字列に一致するかどうかを返す。
+///
+/// `%` は 0 文字以上の任意の文字の並びに、`_` は任意の 1 文字に一致する。文字は
+/// Unicode のスカラー値で数える。
+///
+/// 作業用の領域を確保せずに、先頭から 1 文字ずつ照合する。一致しなくなったら、
+/// 直近の `%` に 1 文字多く割り当ててやり直す。直近の `%` より前の `%` へ戻る必要はない。
+/// 前の `%` に多く割り当てて一致する場合は、直近の `%` に多く割り当てても一致するためである。
+/// 最悪の計算量は、文字列の長さとパターンの長さの積に比例する。
 fn like_matches(text: &str, pattern: &str) -> bool {
-    let text: Vec<char> = text.chars().collect();
-    let mut previous = vec![false; text.len() + 1];
-    previous[0] = true;
-    for pattern_char in pattern.chars() {
-        let mut current = vec![false; text.len() + 1];
-        if pattern_char == '%' {
-            current[0] = previous[0];
+    // まだ照合していない文字列とパターン
+    let mut text_rest = text.chars();
+    let mut pattern_rest = pattern.chars();
+    // 直近の `%` の直後のパターンと、その `%` の後ろを照合し始める文字列の位置
+    let mut retry: Option<(core::str::Chars<'_>, core::str::Chars<'_>)> = None;
+    loop {
+        let mut pattern_next = pattern_rest.clone();
+        match pattern_next.next() {
+            Some('%') => {
+                // まず `%` を 0 文字に割り当てて、続きを照合する
+                pattern_rest = pattern_next;
+                retry = Some((pattern_rest.clone(), text_rest.clone()));
+                continue;
+            }
+            Some(pattern_char) => {
+                let mut text_next = text_rest.clone();
+                if let Some(text_char) = text_next.next()
+                    && (pattern_char == '_' || pattern_char == text_char)
+                {
+                    pattern_rest = pattern_next;
+                    text_rest = text_next;
+                    continue;
+                }
+            }
+            None => {
+                if text_rest.as_str().is_empty() {
+                    return true;
+                }
+            }
         }
-        for (index, text_char) in text.iter().enumerate() {
-            current[index + 1] = match pattern_char {
-                '%' => previous[index + 1] || current[index],
-                '_' => previous[index],
-                character => previous[index] && character == *text_char,
-            };
+        // 一致しなかった。直近の `%` に 1 文字多く割り当てて、その直後からやり直す
+        let Some((retry_pattern, retry_text)) = &mut retry else {
+            return false;
+        };
+        if retry_text.next().is_none() {
+            // 割り当てられる文字が残っていない
+            return false;
         }
-        previous = current;
+        pattern_rest = retry_pattern.clone();
+        text_rest = retry_text.clone();
     }
-    previous[text.len()]
 }
 
 /// 二項演算を評価する。
@@ -945,17 +1003,17 @@ fn eval_in_list(
     expr: &BoundExpr,
     list: &[BoundExpr],
     negated: bool,
-    row: &[Value],
+    row: RowRef<'_>,
     context: &mut ExecContext,
 ) -> Result<Value, ExecError> {
-    let value = eval_expr(expr, row, context)?;
+    let value = eval_operand(expr, row, context)?;
     if value.is_null() {
         return Ok(Value::Null);
     }
     let mut saw_null = false;
     let mut matched = false;
     for item in list {
-        let item = eval_expr(item, row, context)?;
+        let item = eval_operand(item, row, context)?;
         if item.is_null() {
             saw_null = true;
             continue;
@@ -992,7 +1050,8 @@ fn eval_in_set(
     if value.is_null() {
         return Ok(Value::Null);
     }
-    if values.contains(&ValueKey(vec![value.clone()])) {
+    // 値を複写せずに、1 つの値からなるキーとして検索する
+    if values.contains(&RowKeyRef(RowRef::Values(core::slice::from_ref(value)))) {
         return Ok(Value::Boolean(!negated));
     }
     if has_null {
@@ -1008,12 +1067,12 @@ fn eval_between(
     low: &BoundExpr,
     high: &BoundExpr,
     negated: bool,
-    row: &[Value],
+    row: RowRef<'_>,
     context: &mut ExecContext,
 ) -> Result<Value, ExecError> {
-    let value = eval_expr(expr, row, context)?;
-    let low = eval_expr(low, row, context)?;
-    let high = eval_expr(high, row, context)?;
+    let value = eval_operand(expr, row, context)?;
+    let low = eval_operand(low, row, context)?;
+    let high = eval_operand(high, row, context)?;
     let lower = eval_comparison(&value, &low, BinaryOp::Gte);
     let upper = eval_comparison(&value, &high, BinaryOp::Lte);
     let result = eval_and_values(&lower, &upper)?;
@@ -1633,7 +1692,7 @@ impl Hash for ValueKey {
 }
 
 /// グループ化のキーで使う値のハッシュを計算する。
-fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
+pub(super) fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
     match value {
         Value::Null => 0u8.hash(state),
         Value::Boolean(value) => {

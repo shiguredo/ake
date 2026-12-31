@@ -66,6 +66,14 @@ pub const QUERIES: &[QueryCase] = &[
         name: "window_sum",
         sql: "SELECT id, sum(value) OVER (ORDER BY id) AS total FROM events WHERE id < 20000",
     },
+    QueryCase {
+        name: "order_by_limit",
+        sql: "SELECT id, value FROM events ORDER BY value DESC LIMIT 10",
+    },
+    QueryCase {
+        name: "aggregate_simple",
+        sql: "SELECT kind, count(*) AS n FROM events GROUP BY kind ORDER BY kind",
+    },
 ];
 
 /// イベントの種類。

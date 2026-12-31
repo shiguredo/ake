@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use shiguredo_zstd::decoder::{Decoder as ZstdDecoder, RECOMMENDED_MAX_WINDOW_SIZE};
 use shiguredo_zstd::error::Error as ZstdError;
 
-use crate::parquet::column::{Column, ColumnBatch, ShreddedScalar, Values, VariantValue};
+use crate::parquet::column::{Column, ColumnBatch, Values, VariantValue};
 use crate::parquet::compression::Compression;
 use crate::parquet::dictionary;
 use crate::parquet::error::Error;
@@ -944,20 +944,22 @@ fn checked_leaf_bytes(base: usize, leaf: &Leaf, limits: &ReadLimits) -> Result<u
         })
 }
 
-/// `typed_value` の葉の、`row` 行目の値を取り出す。
+/// `typed_value` の葉の、`row` 行目の値から Variant の値を作る。
 ///
+/// 根拠: Apache Parquet Format の VariantShredding.md "Reconstructing a Shredded Variant"。
+/// 整数は Variant の整数に、浮動小数点数は Variant の倍精度浮動小数点数になる。
 /// 値がない行の内容は使わない。
 ///
 /// # Panics
 ///
 /// `values` が Shredding した `typed_value` のデータ型ではない場合はパニックする。
 /// スキーマから同じデータ型の葉を作っているため、そのような値は渡されない。
-fn typed_scalar_at(values: &Values, row: usize) -> ShreddedScalar {
+fn typed_variant_at(values: &Values, row: usize) -> Variant {
     match values {
-        Values::Boolean(values) => ShreddedScalar::Boolean(values[row]),
-        Values::Int64(values) => ShreddedScalar::Int64(values[row]),
-        Values::Float64(values) => ShreddedScalar::Float64(values[row]),
-        Values::String(values) => ShreddedScalar::String(values[row].clone()),
+        Values::Boolean(values) => Variant::Boolean(values[row]),
+        Values::Int64(values) => Variant::Integer(values[row]),
+        Values::Float64(values) => Variant::Double(values[row]),
+        Values::String(values) => Variant::String(values[row].clone()),
         _ => unreachable!("never happens: a shredded value column has a primitive type"),
     }
 }
@@ -1075,6 +1077,9 @@ fn reconstruct_variant(
         }
         // オブジェクトである。Shredding したフィールドと、`value` に残したフィールドを合わせる
         let mut fields: Vec<(String, Variant)> = Vec::new();
+        // キーの辞書は、この行の値を最初に Variant として読むときに 1 回だけ読む。
+        // 同じ行のフィールドは同じ metadata を参照するため、読み直す必要はない
+        let mut dictionary: Option<Vec<&str>> = None;
         for (index, shredded_field) in shredding.fields().iter().enumerate() {
             let field_bytes = &field_values[index].0[row];
             let field_present =
@@ -1090,15 +1095,15 @@ fn reconstruct_variant(
                 (false, false) => continue,
                 // 型が一致しない値は、`value` に Variant として入っている
                 (true, false) => {
-                    let field = variant::decode(metadata.as_slice(), field_bytes)?;
+                    let dictionary = row_dictionary(&mut dictionary, &metadata)?;
+                    let field = variant::decode_with_dictionary(dictionary, field_bytes)?;
                     fields.push((shredded_field.name().to_string(), field));
                 }
                 // 型が一致した値は、`typed_value` に入っている
                 (false, true) => {
-                    let scalar = typed_scalar_at(&typed_leaves[index].values, row);
                     fields.push((
                         shredded_field.name().to_string(),
-                        variant::from_shredded_scalar(&scalar),
+                        typed_variant_at(&typed_leaves[index].values, row),
                     ));
                 }
             }
@@ -1106,7 +1111,8 @@ fn reconstruct_variant(
         // `value` に残したフィールドを足す。Shredding したフィールドと同じキーがあれば、
         // 再エンコードのときに重複したキーとして拒否される
         if value_present {
-            let partial = variant::decode(metadata.as_slice(), &value_bytes)?;
+            let dictionary = row_dictionary(&mut dictionary, &metadata)?;
+            let partial = variant::decode_with_dictionary(dictionary, &value_bytes)?;
             let Variant::Object(rest) = partial else {
                 return Err(invalid("partially shredded variant value is not an object"));
             };
@@ -1119,6 +1125,22 @@ fn reconstruct_variant(
         );
     }
     Ok(values)
+}
+
+/// 行の metadata から読んだキーの辞書を返す。まだ読んでいなければ、ここで読む。
+///
+/// `cache` は行ごとに空から始める。辞書を必要とする値がない行では metadata を読まないため、
+/// 使われない metadata の形式は確かめない。
+fn row_dictionary<'cache, 'metadata>(
+    cache: &'cache mut Option<Vec<&'metadata str>>,
+    metadata: &'metadata [u8],
+) -> Result<&'cache [&'metadata str], Error> {
+    if cache.is_none() {
+        *cache = Some(variant::decode_dictionary(metadata)?);
+    }
+    Ok(cache
+        .as_deref()
+        .expect("never fails: the dictionary was just decoded"))
 }
 
 /// 読み出すカラムの選択。

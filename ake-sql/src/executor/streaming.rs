@@ -15,6 +15,7 @@ use super::aggregate::{AggregateState, aggregate_state, aggregate_update};
 use super::expression::ValueKey;
 use super::ops::{BatchBuilder, filter_batch, project_batch, select_scan_columns, sort_batch};
 use super::sets::dedup_batch;
+use super::topn::TopN;
 use super::window::window_batch;
 use super::{ExecContext, OUTPUT_BATCH_ROWS, QueryInput, QueryResult, ResultBuilder};
 
@@ -57,6 +58,7 @@ impl StreamingQuery {
             input: QueryInput::new(BTreeMap::new()),
             remaining: BTreeMap::new(),
             subqueries: BTreeMap::new(),
+            subquery_correlations: BTreeMap::new(),
             outer_rows: Vec::new(),
             retain_tables: false,
         };
@@ -111,16 +113,24 @@ impl StreamingQuery {
                 }
                 Stage::Sort { keys, batches } => {
                     if !batches.is_empty() {
-                        let batch = Batch::concat(batches)?;
+                        let batch = Batch::concat_executor(batches)?;
                         let sorted = sort_batch(batch, &keys)?;
                         self.push_stage(index + 1, sorted)?;
                     }
                 }
                 Stage::Window { windows, batches } => {
                     if !batches.is_empty() {
-                        let batch = Batch::concat(batches)?;
+                        let batch = Batch::concat_executor(batches)?;
                         let output = window_batch(batch, &windows, &mut self.context)?;
                         self.push_stage(index + 1, output)?;
+                    }
+                }
+                Stage::TopN { offset, limit, top } => {
+                    for batch in top.finish(offset, limit)? {
+                        self.push_stage(index + 1, batch)?;
+                        if self.done {
+                            break;
+                        }
                     }
                 }
                 other => {
@@ -190,6 +200,15 @@ impl StreamingQuery {
                 batches.push(batch);
                 self.stages[index] = Stage::Window { windows, batches };
                 Ok(())
+            }
+            Stage::TopN {
+                offset,
+                limit,
+                mut top,
+            } => {
+                let result = top.push_batch(&batch);
+                self.stages[index] = Stage::TopN { offset, limit, top };
+                result
             }
             Stage::Limit {
                 mut offset_remaining,
@@ -302,6 +321,12 @@ enum Stage {
     Window {
         windows: Vec<WindowCall>,
         batches: Vec<Batch>,
+    },
+    /// 並び替えと LIMIT をまとめて行う。上位の行だけを保持する。
+    TopN {
+        offset: usize,
+        limit: usize,
+        top: TopN,
     },
     /// LIMIT と OFFSET。
     Limit {
@@ -416,6 +441,23 @@ fn build_streaming_stages(
             limit,
             offset,
         } => {
+            // 並び替えと LIMIT が重なる場合は、上位の行だけを保持して並び替える
+            if let LogicalPlan::Sort {
+                input: sort_input,
+                keys,
+            } = &**input
+                && let Some(limit) = *limit
+                && limit > 0
+                && let Some(keep) = offset.checked_add(limit)
+            {
+                let scan = build_streaming_stages(sort_input, stages)?;
+                stages.push(Stage::TopN {
+                    offset: *offset,
+                    limit,
+                    top: TopN::new(keys, keep),
+                });
+                return Ok(scan);
+            }
             let scan = build_streaming_stages(input, stages)?;
             stages.push(Stage::Limit {
                 offset_remaining: *offset,

@@ -32,6 +32,10 @@ const QUERIES: &[(&str, &str)] = &[
         "window_sum",
         "SELECT id, sum(value) OVER (ORDER BY id) AS total FROM events WHERE id < 20000",
     ),
+    (
+        "order_by_limit",
+        "SELECT id, value FROM events ORDER BY value DESC LIMIT 10",
+    ),
 ];
 
 fn main() {

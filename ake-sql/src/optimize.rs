@@ -215,6 +215,180 @@ impl Optimizer {
                         None => (new_input, input_remap),
                     };
                 }
+                // 外部結合では、保持される側だけを参照する条件をその入力へ押し下げる。
+                // 反対側の条件は、一致しなかった行の扱いが変わるため結合の上に残す
+                if let LogicalPlan::Join {
+                    left,
+                    right,
+                    join_type,
+                    condition,
+                } = &**input
+                    && matches!(
+                        join_type,
+                        JoinType::Left | JoinType::Right | JoinType::AsofLeft
+                    )
+                {
+                    let left_width = plan_output_width(left);
+                    let (left_predicate, right_predicate, remaining) =
+                        split_join_filter(predicate, left_width);
+                    let push_left = matches!(join_type, JoinType::Left | JoinType::AsofLeft);
+                    let (pushed_predicate, kept_predicate) = if push_left {
+                        // 右側の条件は右側の入力の位置から結合の出力の位置へ戻す
+                        let kept = right_predicate.map(|predicate| {
+                            map_expr_columns(&predicate, &|index| index + left_width)
+                        });
+                        (left_predicate, kept)
+                    } else {
+                        (right_predicate, left_predicate)
+                    };
+                    let remaining = combine_optional(remaining, kept_predicate);
+                    let new_input_plan = if push_left {
+                        LogicalPlan::Join {
+                            left: Box::new(wrap_filter(left, pushed_predicate)),
+                            right: right.clone(),
+                            join_type: *join_type,
+                            condition: condition.clone(),
+                        }
+                    } else {
+                        LogicalPlan::Join {
+                            left: left.clone(),
+                            right: Box::new(wrap_filter(right, pushed_predicate)),
+                            join_type: *join_type,
+                            condition: condition.clone(),
+                        }
+                    };
+                    let input_width = plan_output_width(&new_input_plan);
+                    let mut input_required = vec![false; input_width];
+                    copy_required(required, &mut input_required);
+                    if let Some(remaining) = &remaining {
+                        collect_expr_columns(remaining, &mut input_required);
+                    }
+                    // 残った条件は枝刈りにも使うため、カラムの位置を写す前に最適化する
+                    let identity: Vec<usize> = (0..input_width).collect();
+                    let optimized_remaining = remaining
+                        .as_ref()
+                        .map(|remaining| self.optimize_expr(remaining, &identity));
+                    let (new_input, input_remap) = self.optimize_node(
+                        &new_input_plan,
+                        &input_required,
+                        optimized_remaining.as_ref(),
+                    );
+                    return match optimized_remaining {
+                        Some(remaining) => {
+                            let new_predicate = rewrite_columns(&remaining, &input_remap);
+                            (
+                                LogicalPlan::Filter {
+                                    input: Box::new(new_input),
+                                    predicate: new_predicate,
+                                },
+                                input_remap,
+                            )
+                        }
+                        None => (new_input, input_remap),
+                    };
+                }
+                // 結合以外にも、行の並びやカラムの位置を変えずに条件を通せる節があれば、
+                // 条件を内側へ押し下げる。スキャンの枝刈りに使えるようにし、行を早く減らす
+                match &**input {
+                    LogicalPlan::Subquery { input: inner } => {
+                        // 派生テーブルと CTE はカラムの位置を変えないので、条件を内側へ移す
+                        let pushed = LogicalPlan::Filter {
+                            input: inner.clone(),
+                            predicate: predicate.clone(),
+                        };
+                        let (new_inner, inner_remap) = self.optimize_node(&pushed, required, None);
+                        return (
+                            LogicalPlan::Subquery {
+                                input: Box::new(new_inner),
+                            },
+                            inner_remap,
+                        );
+                    }
+                    LogicalPlan::Project {
+                        input: inner,
+                        expressions,
+                        visible,
+                    } => {
+                        // 射影がカラムの参照だけなら、条件のカラムを入力のカラムへ写して移す
+                        if let Some(pushed_predicate) =
+                            rewrite_predicate_through_project(predicate, expressions)
+                        {
+                            let pushed = LogicalPlan::Filter {
+                                input: inner.clone(),
+                                predicate: pushed_predicate,
+                            };
+                            let new_plan = LogicalPlan::Project {
+                                input: Box::new(pushed),
+                                expressions: expressions.clone(),
+                                visible: *visible,
+                            };
+                            return self.optimize_node(&new_plan, required, None);
+                        }
+                    }
+                    LogicalPlan::Filter {
+                        input: inner,
+                        predicate: inner_predicate,
+                    } => {
+                        // 重なったフィルタは 1 つにまとめ、スキャンへ伝える条件をそろえる。
+                        // 内側の条件を先に評価する順序を保つ
+                        let pushed = LogicalPlan::Filter {
+                            input: inner.clone(),
+                            predicate: BoundExpr::Binary {
+                                op: BinaryOp::And,
+                                left: Box::new(inner_predicate.clone()),
+                                right: Box::new(predicate.clone()),
+                                result: Type::Boolean,
+                            },
+                        };
+                        return self.optimize_node(&pushed, required, None);
+                    }
+                    LogicalPlan::SetOperation {
+                        left,
+                        right,
+                        operator,
+                        all,
+                    } => {
+                        // 集合演算は行の集合を求めた後に条件を適用するのと同じなので、
+                        // 条件を左右の入力へ移す
+                        let pushed = LogicalPlan::SetOperation {
+                            left: Box::new(LogicalPlan::Filter {
+                                input: left.clone(),
+                                predicate: predicate.clone(),
+                            }),
+                            right: Box::new(LogicalPlan::Filter {
+                                input: right.clone(),
+                                predicate: predicate.clone(),
+                            }),
+                            operator: *operator,
+                            all: *all,
+                        };
+                        return self.optimize_node(&pushed, required, None);
+                    }
+                    LogicalPlan::Sort { input: inner, keys } => {
+                        // 並び替えは行の集合とカラムの位置を変えないので、条件を内側へ移す
+                        let pushed = LogicalPlan::Sort {
+                            input: Box::new(LogicalPlan::Filter {
+                                input: inner.clone(),
+                                predicate: predicate.clone(),
+                            }),
+                            keys: keys.clone(),
+                        };
+                        return self.optimize_node(&pushed, required, None);
+                    }
+                    LogicalPlan::Distinct { input: inner, keys } if keys.is_none() => {
+                        // 通常の DISTINCT は全カラムで重複を判定するため、
+                        // 同じ行はまとめて残るか除かれるかになる。条件を内側へ移せる
+                        let pushed = LogicalPlan::Distinct {
+                            input: Box::new(LogicalPlan::Filter {
+                                input: inner.clone(),
+                                predicate: predicate.clone(),
+                            }),
+                            keys: None,
+                        };
+                        return self.optimize_node(&pushed, required, None);
+                    }
+                    _ => {}
+                }
                 let input_width = plan_output_width(input);
                 let mut input_required = vec![false; input_width];
                 copy_required(required, &mut input_required);
@@ -1217,6 +1391,87 @@ fn rewrite_columns(expr: &BoundExpr, remap: &[usize]) -> BoundExpr {
     map_expr_columns(expr, &|index| remap[index])
 }
 
+/// 射影を通り抜けられる条件なら、射影の入力のカラムを参照する条件へ写す。
+///
+/// 条件が参照する射影の出力カラムがすべてカラムの参照だけで作られている場合に
+/// だけ写す。式を複製すると、エラーの発生する行が変わる可能性があるためである。
+/// サブクエリを含む条件は、外側のカラムの位置が変わるため写さない。
+fn rewrite_predicate_through_project(
+    predicate: &BoundExpr,
+    expressions: &[BoundExpr],
+) -> Option<BoundExpr> {
+    if expr_contains_subquery(predicate) {
+        return None;
+    }
+    // 射影に計算式があると、条件より先に評価されていた式が評価されなくなる。
+    // エラーの発生しうる式の評価順序を変えないため、参照だけの射影に限る
+    if !expressions
+        .iter()
+        .all(|expression| matches!(expression, BoundExpr::Column { .. }))
+    {
+        return None;
+    }
+    let valid = core::cell::Cell::new(true);
+    let mapped = map_expr_columns(predicate, &|index| match expressions.get(index) {
+        Some(BoundExpr::Column { index: source, .. }) => *source,
+        _ => {
+            valid.set(false);
+            0
+        }
+    });
+    if valid.get() { Some(mapped) } else { None }
+}
+
+/// 式がサブクエリを含むかどうかを返す。
+fn expr_contains_subquery(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::Subquery { .. } | BoundExpr::Exists { .. } | BoundExpr::InSubquery { .. } => {
+            true
+        }
+        BoundExpr::Column { .. }
+        | BoundExpr::OuterColumn { .. }
+        | BoundExpr::Literal { .. }
+        | BoundExpr::Window { .. } => false,
+        BoundExpr::List { elements, .. } => elements.iter().any(expr_contains_subquery),
+        BoundExpr::Cast { expr, .. }
+        | BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. } => expr_contains_subquery(expr),
+        BoundExpr::Binary { left, right, .. } => {
+            expr_contains_subquery(left) || expr_contains_subquery(right)
+        }
+        BoundExpr::InList { expr, list, .. } => {
+            expr_contains_subquery(expr) || list.iter().any(expr_contains_subquery)
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_subquery(expr)
+                || expr_contains_subquery(low)
+                || expr_contains_subquery(high)
+        }
+        BoundExpr::Aggregate {
+            arguments, filter, ..
+        } => {
+            arguments.iter().any(expr_contains_subquery)
+                || filter.as_deref().is_some_and(expr_contains_subquery)
+        }
+        BoundExpr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches.iter().any(|(condition, result)| {
+                expr_contains_subquery(condition) || expr_contains_subquery(result)
+            }) || else_expr.as_deref().is_some_and(expr_contains_subquery)
+        }
+        BoundExpr::Coalesce { arguments, .. } => arguments.iter().any(expr_contains_subquery),
+        BoundExpr::Function { arguments, .. } => arguments.iter().any(expr_contains_subquery),
+        BoundExpr::Like { expr, pattern, .. } => {
+            expr_contains_subquery(expr) || expr_contains_subquery(pattern)
+        }
+    }
+}
+
 /// 右側の式のカラム位置を、結合前の右側の位置に戻す。
 fn shift_columns(expr: &BoundExpr, offset: usize) -> BoundExpr {
     map_expr_columns(expr, &|index| index - offset)
@@ -1233,6 +1488,20 @@ fn projection_remap(scan_columns: &[usize], union_columns: &[usize]) -> Vec<usiz
                 .expect("scan column must be in the table projection")
         })
         .collect()
+}
+
+/// 2 つの条件があれば AND で結合する。
+fn combine_optional(left: Option<BoundExpr>, right: Option<BoundExpr>) -> Option<BoundExpr> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(BoundExpr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(left),
+            right: Box::new(right),
+            result: Type::Boolean,
+        }),
+        (Some(condition), None) | (None, Some(condition)) => Some(condition),
+        (None, None) => None,
+    }
 }
 
 /// 式を AND や OR で結合する。

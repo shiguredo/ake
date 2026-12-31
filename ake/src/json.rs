@@ -104,18 +104,34 @@ fn convert(value: RawJsonValue<'_, '_>) -> Result<Variant, Error> {
                 let key = key.to_unquoted_string_str().map_err(invalid_json)?;
                 fields.push((key.into_owned(), convert(field)?));
             }
-            let mut seen = BTreeSet::new();
-            for (key, _) in &fields {
-                if !seen.insert(key.as_str()) {
-                    return Err(Error::DuplicateJsonKey {
-                        position: value.position(),
-                        key: key.to_string(),
-                    });
+            if has_duplicate_key(&fields) {
+                // 重複があるときだけ、文書に現れる順にたどって最初に重複したキーを報告する
+                let mut seen = BTreeSet::new();
+                for (key, _) in &fields {
+                    if !seen.insert(key.as_str()) {
+                        return Err(Error::DuplicateJsonKey {
+                            position: value.position(),
+                            key: key.to_string(),
+                        });
+                    }
                 }
             }
             Ok(Variant::Object(fields))
         }
     }
+}
+
+/// オブジェクトのフィールドに、同じキーが 2 つ以上あるかどうかを返す。
+///
+/// キーへの参照を整列して、隣り合うキーを比べる。重複がない通常の入力では、
+/// キーごとに木の節を確保せずに確かめられる。
+fn has_duplicate_key(fields: &[(String, Variant)]) -> bool {
+    if fields.len() < 2 {
+        return false;
+    }
+    let mut keys: Vec<&str> = fields.iter().map(|(key, _)| key.as_str()).collect();
+    keys.sort_unstable();
+    keys.windows(2).any(|pair| pair[0] == pair[1])
 }
 
 /// JSON の整数の文字列を Variant の値にする。保存できる範囲を超えている場合は `None` を返す。

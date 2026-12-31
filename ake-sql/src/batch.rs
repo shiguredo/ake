@@ -56,6 +56,27 @@ impl Batch {
         Ok(Self { columns, num_rows })
     }
 
+    /// 実行器が組み立てたカラムからバッチを作る。
+    ///
+    /// 実行器は、カラムの長さと値の型が一致することを組み立ての過程で保証している。
+    /// 公開 API から受け取るバッチと違って検証しない。デバッグビルドでは検証する。
+    pub(crate) fn from_executor(columns: Vec<Column>, num_rows: usize) -> Self {
+        debug_assert!(
+            columns.iter().all(|column| column.values.len() == num_rows),
+            "executor batch column length mismatch"
+        );
+        debug_assert!(
+            columns.iter().all(|column| {
+                column
+                    .values
+                    .iter()
+                    .all(|value| value.is_null() || value.data_type() == column.data_type)
+            }),
+            "executor batch value type mismatch"
+        );
+        Self { columns, num_rows }
+    }
+
     /// 行の並びから作る。
     pub fn from_rows(rows: Vec<Vec<Value>>, data_types: &[Type]) -> Result<Self, ExecError> {
         let mut columns: Vec<Vec<Value>> = data_types.iter().map(|_| Vec::new()).collect();
@@ -165,7 +186,7 @@ impl Batch {
                 values,
             });
         }
-        Self::new(columns, indices.len())
+        Ok(Self::from_executor(columns, indices.len()))
     }
 
     /// 先頭から `offset` 行を読み飛ばし、`limit` 行までを切り出す。値を複写せずに移す。
@@ -194,7 +215,7 @@ impl Batch {
                 values,
             });
         }
-        Self::new(columns, end - start)
+        Ok(Self::from_executor(columns, end - start))
     }
 
     /// 指定したカラムだけで新しいバッチを作る。
@@ -228,6 +249,18 @@ impl Batch {
 
     /// 複数のバッチを 1 つにまとめる。
     pub fn concat(batches: Vec<Self>) -> Result<Self, ExecError> {
+        Self::concat_impl(batches, true)
+    }
+
+    /// 実行器が作ったバッチを 1 つにまとめる。
+    ///
+    /// 入力のバッチは実行器が組み立てたものなので、値の型の検証は省く。
+    pub(crate) fn concat_executor(batches: Vec<Self>) -> Result<Self, ExecError> {
+        Self::concat_impl(batches, false)
+    }
+
+    /// 複数のバッチを 1 つにまとめる。
+    fn concat_impl(batches: Vec<Self>, validate: bool) -> Result<Self, ExecError> {
         let total_rows = batches.iter().try_fold(0_usize, |total, batch| {
             total.checked_add(batch.num_rows).ok_or_else(|| {
                 ExecError::new(
@@ -279,7 +312,11 @@ impl Batch {
                 )
             })?;
         }
-        Self::new(columns, num_rows)
+        if validate {
+            Self::new(columns, num_rows)
+        } else {
+            Ok(Self::from_executor(columns, num_rows))
+        }
     }
 }
 

@@ -365,6 +365,69 @@ fn outer_join_filter_stays_above_the_join() {
 }
 
 #[test]
+fn outer_join_pushes_preserved_side_filter_below_the_join() {
+    // LEFT JOIN では左側だけを参照する条件を左側の入力へ押し下げる
+    let sql = "SELECT events.id FROM events LEFT JOIN labels ON events.id = labels.id WHERE events.id < 3";
+    let optimized = assert_same_as_unoptimized(sql);
+    let LogicalPlan::Project { input, .. } = &optimized.plan.plan else {
+        panic!("Project ではない");
+    };
+    let LogicalPlan::Join { left, right, .. } = &**input else {
+        panic!("Filter が消えて Join が Project の直下にある");
+    };
+    assert!(
+        matches!(**left, LogicalPlan::Filter { .. }),
+        "左側にフィルタが押し下げられる"
+    );
+    assert!(
+        matches!(**right, LogicalPlan::Scan { .. }),
+        "右側には条件がないのでフィルタを足さない"
+    );
+    assert!(
+        optimized
+            .table_predicates
+            .get("events")
+            .is_some_and(Option::is_some),
+        "events に枝刈り条件が付く"
+    );
+    let (result, _) = run_optimized(sql);
+    assert_eq!(result.row_count, 2, "条件を満たす左側の行だけが残る");
+
+    // RIGHT JOIN では右側だけを参照する条件を右側の入力へ押し下げる
+    let sql = "SELECT labels.id FROM events RIGHT JOIN labels ON events.id = labels.id WHERE labels.id < 3";
+    let optimized = assert_same_as_unoptimized(sql);
+    let LogicalPlan::Project { input, .. } = &optimized.plan.plan else {
+        panic!("Project ではない");
+    };
+    let LogicalPlan::Join { left, right, .. } = &**input else {
+        panic!("Filter が消えて Join が Project の直下にある");
+    };
+    assert!(
+        matches!(**left, LogicalPlan::Scan { .. }),
+        "左側には条件がないのでフィルタを足さない"
+    );
+    assert!(
+        matches!(**right, LogicalPlan::Filter { .. }),
+        "右側にフィルタが押し下げられる"
+    );
+    let (result, _) = run_optimized(sql);
+    assert_eq!(result.row_count, 2, "条件を満たす右側の行だけが残る");
+
+    // 保持されない側の条件は結合の上に残る
+    let sql = "SELECT events.id FROM events LEFT JOIN labels ON events.id = labels.id WHERE labels.label = 'one'";
+    let optimized = assert_same_as_unoptimized(sql);
+    let LogicalPlan::Project { input, .. } = &optimized.plan.plan else {
+        panic!("Project ではない");
+    };
+    assert!(
+        matches!(**input, LogicalPlan::Filter { .. }),
+        "右側の条件は Join の上に残る"
+    );
+    let (result, _) = run_optimized(sql);
+    assert_eq!(result.row_count, 1, "一致した行だけが残る");
+}
+
+#[test]
 fn cross_join_reads_no_columns_from_the_right_side() {
     // 右側のカラムを使わない CROSS JOIN では、右側は行数だけを読む
     let optimized = assert_same_as_unoptimized("SELECT events.id FROM events CROSS JOIN labels");
@@ -555,6 +618,148 @@ fn window_pushdowns_projections_and_drops_unused_windows() {
 }
 
 #[test]
+fn derived_table_and_cte_filters_are_pushed_below_projection() {
+    // 派生テーブルの外側の条件は内側の射影とスキャンへ届き、枝刈りに使える
+    let sql = "SELECT id FROM (SELECT id, kind FROM events) AS t WHERE id < 3";
+    let optimized = assert_same_as_unoptimized(sql);
+    assert_eq!(
+        optimized.table_projections.get("events"),
+        Some(&vec![0]),
+        "events は id だけを読む"
+    );
+    assert!(
+        optimized
+            .table_predicates
+            .get("events")
+            .is_some_and(Option::is_some),
+        "派生テーブルの外側の条件が枝刈りに届く"
+    );
+    let (result, _) = run_optimized(sql);
+    assert_eq!(result.row_count, 2, "外側の条件で行が減る");
+
+    // CTE でも同じく条件が内側へ届く
+    let sql = "WITH recent AS (SELECT id, kind FROM events) SELECT id FROM recent WHERE id < 3";
+    let optimized = assert_same_as_unoptimized(sql);
+    assert_eq!(
+        optimized.table_projections.get("events"),
+        Some(&vec![0]),
+        "events は id だけを読む"
+    );
+    assert!(
+        optimized
+            .table_predicates
+            .get("events")
+            .is_some_and(Option::is_some),
+        "CTE の外側の条件が枝刈りに届く"
+    );
+
+    // 射影に計算式がある場合は、計算式の評価順序を変えないよう押し下げない
+    let sql = "SELECT id FROM (SELECT id, value + 1 AS v FROM events) AS t WHERE id < 3";
+    let optimized = assert_same_as_unoptimized(sql);
+    assert!(
+        optimized
+            .table_predicates
+            .get("events")
+            .is_some_and(Option::is_none),
+        "計算式を含む射影の外側の条件は押し下げない"
+    );
+}
+
+#[test]
+fn set_operation_filters_are_pushed_to_both_inputs() {
+    // UNION ALL と UNION の外側の条件は、左右の入力へ押し下げる
+    let sql = "SELECT id FROM (SELECT id, kind FROM events UNION ALL SELECT id, label FROM labels) AS t WHERE id < 3";
+    let optimized = assert_same_as_unoptimized(sql);
+    assert_eq!(
+        optimized.table_projections.get("events"),
+        Some(&vec![0]),
+        "events は id だけを読む"
+    );
+    assert_eq!(
+        optimized.table_projections.get("labels"),
+        Some(&vec![0]),
+        "labels は id だけを読む"
+    );
+    for table in ["events", "labels"] {
+        assert!(
+            optimized
+                .table_predicates
+                .get(table)
+                .is_some_and(Option::is_some),
+            "{table} に枝刈り条件が届く"
+        );
+    }
+    let (result, _) = run_optimized(sql);
+    assert_eq!(result.row_count, 4, "左右それぞれで条件を満たす行が残る");
+
+    // UNION でも条件は左右へ届く。重複を判定するため全カラムは残る
+    let sql = "SELECT id FROM (SELECT id, kind FROM events UNION SELECT id, label FROM labels) AS t WHERE id < 3";
+    let optimized = assert_same_as_unoptimized(sql);
+    for table in ["events", "labels"] {
+        assert_eq!(
+            optimized.table_projections.get(table),
+            Some(&vec![0, 1]),
+            "{table} は重複の判定に全カラムを読む"
+        );
+        assert!(
+            optimized
+                .table_predicates
+                .get(table)
+                .is_some_and(Option::is_some),
+            "{table} に枝刈り条件が届く"
+        );
+    }
+    let (result, _) = run_optimized(sql);
+    assert_eq!(result.row_count, 4, "重複を除いた行が残る");
+}
+
+#[test]
+fn sort_distinct_and_nested_filters_are_pushed_down() {
+    // 並び替えと DISTINCT の外側の条件は、行の集合を変えないので内側へ移す
+    let sql = "SELECT id FROM (SELECT id, value FROM events ORDER BY value) AS t WHERE id < 3";
+    let optimized = assert_same_as_unoptimized(sql);
+    assert!(
+        optimized
+            .table_predicates
+            .get("events")
+            .is_some_and(Option::is_some),
+        "並び替えの外側の条件が枝刈りに届く"
+    );
+    let (result, _) = run_optimized(sql);
+    assert_eq!(result.row_count, 2, "条件を満たす行が残る");
+
+    let sql = "SELECT id FROM (SELECT DISTINCT kind, id FROM events) AS t WHERE id < 3";
+    let optimized = assert_same_as_unoptimized(sql);
+    assert!(
+        optimized
+            .table_predicates
+            .get("events")
+            .is_some_and(Option::is_some),
+        "DISTINCT の外側の条件が枝刈りに届く"
+    );
+    let (result, _) = run_optimized(sql);
+    assert_eq!(result.row_count, 2, "条件を満たす行が残る");
+
+    // 重なったフィルタはまとめてスキャンへ渡す
+    let sql = "SELECT id FROM (SELECT id, kind FROM events WHERE kind = 'a') AS t WHERE id < 3";
+    let optimized = assert_same_as_unoptimized(sql);
+    assert!(
+        optimized
+            .table_predicates
+            .get("events")
+            .is_some_and(Option::is_some),
+        "まとめた条件が枝刈りに届く"
+    );
+    let (result, _) = run_optimized(sql);
+    assert_eq!(result.row_count, 1, "両方の条件を満たす行だけが残る");
+
+    // サブクエリを含む条件は、外側のカラムの位置が変わるため射影を通して押し下げない
+    assert_same_as_unoptimized(
+        "SELECT id FROM (SELECT id, kind FROM events) AS t WHERE EXISTS (SELECT 1 FROM labels WHERE labels.id = t.id) ORDER BY id",
+    );
+}
+
+#[test]
 fn count_star_reads_no_columns() {
     // count(*) はカラムを読まない
     let optimized = assert_same_as_unoptimized("SELECT count(*) AS n FROM events");
@@ -724,6 +929,9 @@ fn optimize_is_idempotent_for_complex_plans() {
         "SELECT events.id, labels.label FROM events JOIN labels ON events.id = labels.id WHERE events.id < 3",
         "SELECT id FROM events WHERE id IN (SELECT id FROM labels) AND id < 4",
         "WITH recent AS (SELECT id, kind FROM events WHERE id < 4) SELECT id FROM recent",
+        "SELECT id FROM (SELECT id, kind FROM events) AS t WHERE id < 3",
+        "WITH recent AS (SELECT id, kind FROM events) SELECT id FROM recent WHERE id < 3",
+        "SELECT id FROM (SELECT id, kind FROM events UNION ALL SELECT id, label FROM labels) AS t WHERE id < 3",
         "SELECT id, sum(value) OVER (ORDER BY id) AS total FROM events",
         "SELECT DISTINCT ON (kind) id FROM events ORDER BY value DESC",
         "SELECT id FROM events QUALIFY row_number() OVER (ORDER BY id) <= 2 ORDER BY id",

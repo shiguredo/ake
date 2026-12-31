@@ -26,9 +26,11 @@ mod aggregate;
 mod expression;
 mod join;
 mod ops;
+mod row;
 mod sets;
 mod streaming;
 mod subquery;
+mod topn;
 mod window;
 
 pub use streaming::{StreamingQuery, is_streamable_plan};
@@ -39,7 +41,9 @@ use join::{HashJoinSpec, asof_join, hash_join_condition, join_batches_into, stre
 use ops::{
     BatchBuilder, filter_batch, project_batch, select_scan_columns, sort_batch, stream_limit,
 };
+use row::RowRef;
 use sets::{dedup_batch, stream_except, stream_intersect, stream_union};
+use topn::TopN;
 use window::window_batch;
 
 /// 出力バッチの行数の上限。
@@ -147,6 +151,7 @@ pub fn execute_with_tables(plan: &QueryPlan, input: QueryInput) -> Result<QueryR
         input,
         remaining: scan_counts(&plan.plan),
         subqueries: BTreeMap::new(),
+        subquery_correlations: BTreeMap::new(),
         outer_rows: Vec::new(),
         retain_tables: plan_contains_outer_column(&plan.plan),
     };
@@ -237,6 +242,10 @@ pub(in crate::executor) struct ExecContext {
     pub(in crate::executor) remaining: BTreeMap<String, usize>,
     /// サブクエリの結果のキャッシュ。
     pub(in crate::executor) subqueries: BTreeMap<(usize, usize), CachedSubquery>,
+    /// サブクエリが外側の行を参照するかどうかのキャッシュ。
+    ///
+    /// キーは `subqueries` と同じく、サブクエリの式の位置である。
+    pub(in crate::executor) subquery_correlations: BTreeMap<(usize, usize), bool>,
     /// 外側の問い合わせの行。直近の外側が末尾になる。
     pub(in crate::executor) outer_rows: Vec<Vec<Value>>,
     /// スキャンしたテーブルを消費せずに残すかどうか。
@@ -374,7 +383,7 @@ pub(in crate::executor) fn collect_plan(
         };
         eval_plan_into(plan, context, &mut sink, stop)?;
     }
-    Batch::concat(batches)
+    Batch::concat_executor(batches)
 }
 
 /// プランが出力するカラムの数を返す。
@@ -516,10 +525,12 @@ pub(in crate::executor) fn eval_plan_into(
                 .collect();
             for row in rows {
                 for (index, expr) in row.iter().enumerate() {
-                    columns[index].values.push(eval_expr(expr, &[], context)?);
+                    columns[index]
+                        .values
+                        .push(eval_expr(expr, RowRef::Values(&[]), context)?);
                 }
             }
-            let batch = Batch::new(columns, rows.len())?;
+            let batch = Batch::from_executor(columns, rows.len());
             sink(context, batch)?;
             Ok(())
         }
@@ -666,7 +677,46 @@ pub(in crate::executor) fn eval_plan_into(
             input,
             limit,
             offset,
-        } => stream_limit(input, *limit, *offset, context, sink, stop),
+        } => {
+            // 並び替えと LIMIT が重なる場合は、上位の行だけを保持して並び替える。
+            // 入力をすべて並び替えてから先頭を切り出すより、計算量とメモリが小さい
+            if let LogicalPlan::Sort {
+                input: sort_input,
+                keys,
+            } = &**input
+                && let Some(limit) = *limit
+                && limit > 0
+                && let Some(keep) = offset.checked_add(limit)
+            {
+                let mut top = TopN::new(keys, keep);
+                let mut seen_batch = false;
+                {
+                    let mut top_sink = |_: &mut ExecContext, batch: Batch| {
+                        seen_batch = true;
+                        top.push_batch(&batch)
+                    };
+                    eval_plan_into(sort_input, context, &mut top_sink, stop)?;
+                }
+                if stop.get() {
+                    return Ok(());
+                }
+                let batches = top.finish(*offset, limit)?;
+                if !seen_batch {
+                    return Err(ExecError::new(
+                        ExecErrorKind::InvalidPlan,
+                        "no input batches",
+                    ));
+                }
+                for batch in batches {
+                    sink(context, batch)?;
+                    if stop.get() {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+            stream_limit(input, *limit, *offset, context, sink, stop)
+        }
     }
 }
 
@@ -697,8 +747,8 @@ fn stream_unnest(
                 if stop.get() {
                     return Ok(());
                 }
-                let row = batch.row(row_index)?;
-                let value = eval_expr(expression, &row, context)?;
+                let row = RowRef::of(&batch, row_index)?;
+                let value = eval_expr(expression, row, context)?;
                 let Value::List { values, .. } = value else {
                     if value.is_null() {
                         continue;
@@ -713,7 +763,9 @@ fn stream_unnest(
                         .as_mut()
                         .expect("unnest builder must be initialized");
                     let mut output = Vec::with_capacity(row.len() + 1 + usize::from(ordinality));
-                    output.extend(row.iter().cloned());
+                    for column_index in 0..row.len() {
+                        output.push(row.value(column_index)?.clone());
+                    }
                     output.push(element);
                     if ordinality {
                         output.push(Value::Int64(i64::try_from(index + 1).map_err(|_| {
