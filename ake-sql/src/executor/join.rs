@@ -5,7 +5,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
 
+use hashbrown::Equivalent;
 use hashbrown::HashMap;
 
 use crate::batch::Batch;
@@ -17,10 +19,97 @@ use crate::plan::{
 use crate::types::Type;
 use crate::value::Value;
 
-use super::expression::{ValueKey, compare_non_null_values, eval_expr};
+use super::expression::{
+    ValueKey, compare_for_grouping, compare_non_null_values, eval_expr, hash_value,
+};
 use super::ops::BatchBuilder;
 use super::row::{RowKeyRef, RowRef};
 use super::{BatchSink, ExecContext, OUTPUT_BATCH_ROWS, collect_plan, eval_plan_into};
+
+/// ハッシュ結合の 1 つの値からなるキー。
+///
+/// [`ValueKey`] を 1 つの値だけで使うと、値ごとに `Vec` を確保してしまう。
+/// ハッシュと等値の判定は、長さ 1 の [`ValueKey`] と同じ結果になるようにする。
+#[derive(Debug, Clone)]
+struct JoinKey(Value);
+
+impl PartialEq for JoinKey {
+    fn eq(&self, other: &Self) -> bool {
+        compare_for_grouping(&self.0, &other.0) == Ordering::Equal
+    }
+}
+
+impl Eq for JoinKey {}
+
+impl Hash for JoinKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // 長さ 1 の `ValueKey` と同じ順序でハッシュへ入れる
+        1usize.hash(state);
+        hash_value(&self.0, state);
+    }
+}
+
+impl Equivalent<JoinKey> for RowKeyRef<'_> {
+    fn equivalent(&self, key: &JoinKey) -> bool {
+        if self.0.len() != 1 {
+            return false;
+        }
+        self.0
+            .get(0)
+            .is_some_and(|left| compare_for_grouping(left, &key.0) == Ordering::Equal)
+    }
+}
+
+/// ハッシュ結合の build 側で、同じキーを持つ行の位置を保持する。
+///
+/// 一致する行が 1 件だけのときは `Vec` を確保しない。
+#[derive(Debug)]
+enum BuildMatches {
+    /// 一致する行が 1 件だけの場合の、その位置。
+    One(usize),
+    /// 一致する行が複数ある場合の、その位置の並び。
+    Many(Vec<usize>),
+}
+
+impl BuildMatches {
+    /// 一致する行の位置を追加する。
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Many(vec![first, index]);
+            }
+            Self::Many(indices) => indices.push(index),
+        }
+    }
+
+    /// 一致する行の位置を順に返す。
+    fn iter(&self) -> BuildMatchesIter<'_> {
+        match self {
+            Self::One(index) => BuildMatchesIter::One(Some(*index)),
+            Self::Many(indices) => BuildMatchesIter::Many(indices.iter()),
+        }
+    }
+}
+
+/// [`BuildMatches`] の行の位置を順に返す反復子。
+enum BuildMatchesIter<'a> {
+    /// 1 件だけの場合。
+    One(Option<usize>),
+    /// 複数ある場合。
+    Many(core::slice::Iter<'a, usize>),
+}
+
+impl Iterator for BuildMatchesIter<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(index) => index.take(),
+            Self::Many(indices) => indices.next().copied(),
+        }
+    }
+}
 
 /// 出力バッチを流すための状態。
 struct ExecEmitter<'context, 'sink> {
@@ -224,15 +313,19 @@ pub(super) fn stream_hash_join(
             ),
         ));
     }
-    let mut map: HashMap<ValueKey, Vec<usize>> = HashMap::new();
+    let mut map: HashMap<JoinKey, BuildMatches> = HashMap::new();
     for build_index in 0..build.num_rows {
         let key = eval_expr(build_expr, RowRef::of(&build, build_index)?, context)?;
         if key.is_null() {
             continue;
         }
-        map.entry(ValueKey(vec![key]))
-            .or_default()
-            .push(build_index);
+        let lookup = RowKeyRef(RowRef::Values(core::slice::from_ref(&key)));
+        match map.get_mut(&lookup) {
+            Some(matches) => matches.push(build_index),
+            None => {
+                map.insert(JoinKey(key), BuildMatches::One(build_index));
+            }
+        }
     }
     let mut matched_build = vec![false; build.num_rows];
     let mut builder: Option<BatchBuilder> = None;
@@ -277,10 +370,10 @@ pub(super) fn stream_hash_join(
                 }
                 // キーを複写せずに、1 つの値からなるキーとして検索する
                 let lookup = RowKeyRef(RowRef::Values(core::slice::from_ref(&key)));
-                let Some(build_indices) = map.get(&lookup) else {
+                let Some(matches) = map.get(&lookup) else {
                     continue;
                 };
-                for &build_index in build_indices {
+                for build_index in matches.iter() {
                     // 一致した組だけ、左側、右側の順に値を出力へ複写する
                     let joined = if build_left {
                         RowRef::joined(&build, build_index, &batch, probe_index)?
@@ -412,16 +505,20 @@ fn fill_hash_join(
     } else {
         (right, right_expr, left, left_expr)
     };
-    let mut map: HashMap<ValueKey, Vec<usize>> = HashMap::new();
+    let mut map: HashMap<JoinKey, BuildMatches> = HashMap::new();
     for build_index in 0..build_batch.num_rows {
         let row = RowRef::of(build_batch, build_index)?;
         let key = eval_expr(build_expr, row, emitter.context)?;
         if key.is_null() {
             continue;
         }
-        map.entry(ValueKey(vec![key]))
-            .or_default()
-            .push(build_index);
+        let lookup = RowKeyRef(RowRef::Values(core::slice::from_ref(&key)));
+        match map.get_mut(&lookup) {
+            Some(matches) => matches.push(build_index),
+            None => {
+                map.insert(JoinKey(key), BuildMatches::One(build_index));
+            }
+        }
     }
     for probe_index in 0..probe_batch.num_rows {
         if emitter.is_stopped() {
@@ -434,10 +531,10 @@ fn fill_hash_join(
         }
         // キーを複写せずに、1 つの値からなるキーとして検索する
         let lookup = RowKeyRef(RowRef::Values(core::slice::from_ref(&key)));
-        let Some(build_indices) = map.get(&lookup) else {
+        let Some(matches) = map.get(&lookup) else {
             continue;
         };
-        for &build_index in build_indices {
+        for build_index in matches.iter() {
             let (left_index, right_index) = if build_left {
                 (build_index, probe_index)
             } else {
