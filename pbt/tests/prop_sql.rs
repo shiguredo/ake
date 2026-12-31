@@ -7,13 +7,16 @@
 //! 入力バッチの分割とストリーミング実行でも結果が変わらないことを確かめる。
 
 use std::cell::Cell as Counter;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use ake_sql::batch::Batch;
 use ake_sql::binder::bind;
 use ake_sql::decimal::Decimal;
 use ake_sql::exec_error::ExecError;
-use ake_sql::executor::{QueryResult, StreamingQuery, execute, is_streamable_plan};
+use ake_sql::executor::{
+    QueryInput, QueryResult, StreamingQuery, execute, execute_with_tables, is_streamable_plan,
+};
 use ake_sql::interval::Interval;
 use ake_sql::optimize::{optimize, optimize_plan};
 use ake_sql::parser::parse;
@@ -725,6 +728,155 @@ fn prop_projection_matches_input_rows() -> noprop::TestResult {
     ] {
         assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
     }
+    Ok(())
+}
+
+/// 条件の押し下げが、派生テーブル・CTE・並び替え・DISTINCT・集合演算・外部結合で
+/// 実行結果を変えないことを確かめる。
+///
+/// 最適化の前後で実行結果が一致することと、最適化が冪等であることを確かめる。
+/// どの節を通しても、条件がスキャンの枝刈りに届くことをあわせて確かめる。
+#[test]
+fn prop_pushdown_preserves_execution_results() -> noprop::TestResult {
+    let seed = noprop::seed_from_env_or_time("AKE_PBT_SEED")?;
+    let mut runner = noprop::Runner::new(seed);
+
+    // 以下の計数は、対象の領域に実際に到達して検証できたことを確かめるためのものである
+    let cases: [Counter<usize>; 7] = core::array::from_fn(|_| Counter::new(0usize));
+    let pushed_predicates = Counter::new(0usize);
+    let case_names = [
+        "派生テーブル",
+        "CTE",
+        "並び替え",
+        "DISTINCT",
+        "UNION ALL",
+        "UNION",
+        "LEFT JOIN",
+    ];
+
+    runner.run(512, |ctx| {
+        // NULL と小さな値だけを持つ 2 カラムの表を使い、結合でも一致する行を作る
+        let schema = TableSchema {
+            name: String::from("t"),
+            columns: vec![
+                ColumnDef {
+                    name: String::from("c0"),
+                    data_type: Type::Int64,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: String::from("c1"),
+                    data_type: Type::Int64,
+                    nullable: true,
+                },
+            ],
+        };
+        let data_types = [Type::Int64, Type::Int64];
+        let row_count = noprop::sample_usize_in(ctx, 0..=8);
+        let rows: Vec<Vec<Value>> = (0..row_count)
+            .map(|_| {
+                (0..2)
+                    .map(|_| {
+                        if noprop::sample_ratio(ctx, noprop::Ratio::one_nth(4)) {
+                            Value::Null
+                        } else {
+                            Value::Int64(noprop::sample_i64(ctx) % 4)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let batch =
+            Batch::from_rows(rows, &data_types).expect("生成した行はスキーマに一致する");
+
+        // 条件は NULL の判定か数値の比較から選ぶ
+        let column = noprop::sample_usize_in(ctx, 0..2);
+        let predicate = if noprop::sample_bool(ctx) {
+            if noprop::sample_bool(ctx) {
+                format!("c{column} IS NULL")
+            } else {
+                format!("c{column} IS NOT NULL")
+            }
+        } else {
+            let operator = ["=", "<>", "<", ">"][noprop::sample_usize_in(ctx, 0..4)];
+            let literal = noprop::sample_i64(ctx) % 3;
+            format!("c{column} {operator} {literal}")
+        };
+
+        let case = noprop::sample_usize_in(ctx, 0..case_names.len());
+        let sql = match case {
+            0 => format!(
+                "SELECT c0, c1 FROM (SELECT c0, c1 FROM t) AS d WHERE d.{predicate} ORDER BY c0, c1"
+            ),
+            1 => format!(
+                "WITH w AS (SELECT c0, c1 FROM t) SELECT c0, c1 FROM w WHERE w.{predicate} ORDER BY c0, c1"
+            ),
+            2 => format!(
+                "SELECT c0, c1 FROM (SELECT c0, c1 FROM t ORDER BY c0) AS d WHERE d.{predicate} ORDER BY c0, c1"
+            ),
+            3 => format!(
+                "SELECT c0, c1 FROM (SELECT DISTINCT c0, c1 FROM t) AS d WHERE d.{predicate} ORDER BY c0, c1"
+            ),
+            4 => format!(
+                "SELECT c0, c1 FROM (SELECT c0, c1 FROM t UNION ALL SELECT c0, c1 FROM t) AS d WHERE d.{predicate} ORDER BY c0, c1"
+            ),
+            5 => format!(
+                "SELECT c0, c1 FROM (SELECT c0, c1 FROM t UNION SELECT c0, c1 FROM t) AS d WHERE d.{predicate} ORDER BY c0, c1"
+            ),
+            _ => format!(
+                "SELECT a.c0, a.c1, b.c1 FROM t AS a LEFT JOIN t AS b ON a.c0 = b.c0 WHERE a.{predicate} ORDER BY a.c0, a.c1, b.c1"
+            ),
+        };
+        let statement = parse(&sql).expect("生成した SQL は解析できる");
+        let plan = bind(&schema, &statement).expect("生成した SQL は束縛できる");
+
+        // 最適化する前のプランを、全カラムを持つバッチで実行する
+        let mut tables = BTreeMap::new();
+        tables.insert(String::from("t"), vec![batch.clone()]);
+        let expected = execute_with_tables(&plan, QueryInput::new(tables));
+
+        // 最適化したプランを、スキャンが読むカラムだけを持つバッチで実行する
+        let optimized = optimize_plan(&plan);
+        let projection = optimized
+            .table_projections
+            .get("t")
+            .expect("テーブルの射影がある")
+            .clone();
+        if optimized
+            .table_predicates
+            .get("t")
+            .is_some_and(Option::is_some)
+        {
+            pushed_predicates.set(pushed_predicates.get() + 1);
+        }
+        let projected = batch
+            .select_columns(&projection)
+            .expect("スキャンのカラムを射影できる");
+        let mut projected_tables = BTreeMap::new();
+        projected_tables.insert(String::from("t"), vec![projected]);
+        let actual = execute_with_tables(
+            &optimized.plan,
+            QueryInput::with_projections(projected_tables, optimized.table_projections.clone()),
+        );
+        assert_same(&expected, &actual, &sql);
+
+        // 最適化は 2 回呼んでも結果が変わらない
+        let twice = optimize_plan(&optimized.plan);
+        assert_eq!(
+            optimized, twice,
+            "最適化を 2 回呼んでも結果が変わらない\nSQL: {sql}"
+        );
+        cases[case].set(cases[case].get() + 1);
+        Ok(())
+    })?;
+
+    for (name, count) in case_names.iter().zip(&cases) {
+        assert!(count.get() > 0, "{name}に一度も到達していない\n{runner}");
+    }
+    assert!(
+        pushed_predicates.get() > 0,
+        "条件がスキャンの枝刈りに届いていない\n{runner}"
+    );
     Ok(())
 }
 
